@@ -34,6 +34,13 @@ is no substitute: it targets an element, so it never asks which frame is under a
                 one in the header, all away from the origin. ok = each took its click. With 50% saved
                 for platform-portal every mouse click there landed at half its point while `f` still
                 worked: the pane's point was made CSS pixels with tweb's zoom alone. Other engines: n/a
+  toggle-dropdown
+                toggle-dropdown.html, a dropdown that opens on mousedown as react-dropdown does (a card
+                payment page's expiry field was one). A click on its control, a click on option 03,
+                then a double click typed into the tmux client with `mouse on`, so tmux's own click
+                handling runs. ok = the click is one trusted primary press and opens the menu, the
+                option is chosen, and the double click is two presses that open and close it, with no
+                third press after tmux's 300ms double-click timer
   canvas-hints  `f` on canvas-targets.html, three nodes drawn on one <canvas> that answers tweb's
                 `tweb:targets` event. ok = the page was asked, a badge sits on each node, typing
                 node b's label clicks node b and node c's double-clicks node c
@@ -345,13 +352,68 @@ def file_isolation(page):
     return bool(probe.get("done")) and refused and frame_closed and probe.get("img") == "loaded", probe
 
 
+def client_mouse(page, button, col, row, release=False):
+    """A mouse report typed into the tmux CLIENT, as a terminal does, rather than into the pane.
+
+    `Page.mouse` writes into the pane with send-keys, which skips tmux's own click handling. This
+    goes through it: with `mouse on` tmux classifies each press (down, second, triple) and runs its
+    DoubleClick1Pane binding (`send-keys -M`) 300ms after a double click.
+    """
+    page.pane.key(f"\x1b[<{button};{col};{row}{'m' if release else 'M'}")
+
+
+def toggle_dropdown(page):
+    """A dropdown that opens on mousedown (react-dropdown's shape) opens on one click, takes an option,
+    and a double click leaves it as a browser does: two presses, open then closed, no third."""
+    page.eval("(() => { setOpen(false); value.textContent = 'MM'; __log.length = 0; return 1; })()")
+    x, y, width, height = page.rect("#control")
+    control = page.cell(x + width / 2, y + height / 2)
+    page.click(*control)
+    log = page.settle(lambda log: "open" in log)
+    presses = [entry for entry in log if entry.startswith("mousedown")]
+    opened = page.eval("!!document.getElementById('menu')")
+    detail = {"click": log}
+    if not (opened and len(presses) == 1 and "button=0 buttons=1 trusted=true" in presses[0]):
+        return False, detail
+
+    page.eval("(() => { __log.length = 0; return 1; })()")
+    ox, oy, owidth, oheight = page.rect(".option[data-value='03']")
+    page.click(*page.cell(ox + owidth / 2, oy + oheight / 2))
+    log = page.settle(lambda log: any(entry.startswith("select") for entry in log))
+    detail["option"] = log
+    if not ("select 03" in log and page.eval("value.textContent === '03'")
+            and not page.eval("!!document.getElementById('menu')")):
+        return False, detail
+
+    subprocess.run(["tmux", "-L", page.pane.tmux, "set", "-g", "mouse", "on"], check=True)
+    try:
+        page.eval("(() => { __log.length = 0; return 1; })()")
+        client_mouse(page, 35, *control)
+        time.sleep(0.2)
+        for _ in range(2):
+            client_mouse(page, 0, *control)
+            time.sleep(0.06)
+            client_mouse(page, 0, *control, release=True)
+            time.sleep(0.06)
+        # Past tmux's 300ms click timer, which is when a resent press would arrive.
+        time.sleep(0.8)
+        log = page.log()
+    finally:
+        subprocess.run(["tmux", "-L", page.pane.tmux, "set", "-g", "mouse", "off"], check=True)
+    presses = [entry for entry in log if entry.startswith("mousedown")]
+    detail["double"] = log
+    toggles = [entry for entry in log if entry in ("open", "close")]
+    return len(presses) == 2 and toggles == ["open", "close"], detail
+
+
 SCENARIOS = {"popover": popover, "frame-click": frame_click, "frame-drag": frame_drag, "page-drag": page_drag,
              "zoom-out-click": zoomed_click(2), "zoom-in-click": zoomed_click(-2), "host-zoom-click": host_zoom_click,
-             "canvas-hints": canvas_hints,
+             "canvas-hints": canvas_hints, "toggle-dropdown": toggle_dropdown,
              "file-isolation": file_isolation}
 # The fixture each scenario runs on, when not the frame overlay. A `file:` entry is opened from disk,
 # not through the fixture server: the scenario is about what a local page can read.
 FIXTURES = {"canvas-hints": "canvas-targets.html", "host-zoom-click": "zoom-frame.html",
+            "toggle-dropdown": "toggle-dropdown.html",
             "file-isolation": "file:" + str(REPO / "bench" / "pages" / "file-isolation" / "probe.html")}
 
 
