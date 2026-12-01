@@ -1020,8 +1020,7 @@ test("the terminal caret follows the focused field for IME composition", () => {
 
 // The terminal and the page cannot be aligned — different fonts, one on a cell
 // grid — and the preedit text never reaches us, so we cannot draw it ourselves.
-// Give it a cell-aligned surface of its own instead of letting it land on page text.
-test("composition gets a cell-aligned surface past the caret", () => {
+test("composition starts at a cell boundary past the caret", () => {
   const main = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
   // Only main can measure a cell: it owns the pane geometry and the zoom factor.
   assert.match(main, /function cellMetrics\(\)/);
@@ -1034,32 +1033,18 @@ test("composition gets a cell-aligned surface past the caret", () => {
   const zoomStep = main.slice(main.indexOf("function setBrowserZoom(action)"));
   assert.match(zoomStep.slice(0, zoomStep.indexOf("\n}")), /broadcastCellMetrics\(\);/);
   assert.match(electron, /ipcRenderer\.on\("tweb-cell-metrics"/);
-  assert.match(electron, /function imeSlotRect\(caret\)/);
-  // Past the caret, so the character before it keeps its pixels. The backdrop
-  // starts on that exact boundary rather than expanding back over the glyph.
+  assert.match(electron, /function imeSlotPosition\(caret\)/);
   assert.match(electron, /let left = Math\.ceil\(caret\.x \/ cell\.width\) \* cell\.width;/);
-  assert.match(electron, /imeSlotBox\.style\.left = `\$\{rect\.left\}px`;/);
-  // The clearing borrows the nearest opaque input/container background and has no
-  // boundary chrome of its own, so it blends into both light and dark pages.
-  assert.match(electron, /function imeSurfaceColor\(\)/);
-  assert.match(electron, /getComputedStyle\(element\)\.backgroundColor/);
-  const slotStyle = electron.slice(electron.indexOf("function ensureImeSlot()"),
-    electron.indexOf("function removeImeSlot()"));
-  assert.doesNotMatch(slotStyle, /outline:/);
-  assert.doesNotMatch(slotStyle, /box-shadow:/);
-  assert.match(slotStyle, /backdrop-filter:blur\(1\.5px\)/);
-  assert.match(electron, /imeSlotBox\.style\.background = surface;/);
   // At the right edge, wrap to another terminal row instead of moving backward
   // over text on the caret's line.
   assert.match(electron, /top = top \+ cell\.height <= lastRow \? top \+ cell\.height : Math\.max\(0, top - cell\.height\);/);
   assert.match(electron, /left = 0;/);
-  // The reported point is the surface's own cell, which is what the cursor parks on.
-  assert.match(electron, /point = \{ x: slot\.left, y: slot\.top \};/);
-  // A new cell size moves the surface without the caret moving, and the report is
+  assert.match(electron, /return \{ x: left, y: top, height: cell\.height \};/);
+  // A new cell size moves the terminal cursor without the caret moving, and the report is
   // deduped on the reported point.
   assert.match(electron, /lastCaretReport = "";\n\s+reportCaret\(\);/);
   // Hidden offscreen windows may stop servicing rAF after blur. Cleanup must not
-  // depend on another painted frame or the surface and terminal cursor stick around.
+  // depend on another painted frame or the terminal cursor sticks around.
   assert.match(electron, /function handleFocusOut\(\) \{\n\s+queueMicrotask\(\(\) => \{/);
   assert.match(electron, /addEventListener\("focusout", handleFocusOut, true\);/);
   // Same-origin frames share one terminal cursor; a late report from the frame
@@ -1695,16 +1680,11 @@ test("the page keeps its own caret while a field is focused", () => {
   assert.doesNotMatch(report, /caret-?[cC]olor/);
 });
 
-// The slot is up whenever a field has focus — composition is never signalled to the
-// preload — so its alpha is paid every time someone clicks a search box, not only while
-// something is being composed.
-test("the composition surface stays faint enough to be furniture", () => {
-  const surface = electron.slice(electron.indexOf("function imeSurfaceColor()"),
-    electron.indexOf("function imeSlotRect(caret)"));
-  assert.doesNotMatch(surface, /,\.7[0-9]\)/, "the .76 that read as an opaque block");
-  assert.match(surface, /,\.42\)`/);
-  assert.match(surface, /rgba\(24,24,27,\.42\)/);
-  assert.match(surface, /rgba\(255,255,255,\.42\)/);
+// 실제 커서 위치와 preload의 추정값은 입력창의 정렬에 따라 달라질 수 있다.
+test("IME positioning does not paint over the page", () => {
+  const caretCode = electron.slice(electron.indexOf("// --- caret reporting ---"),
+    electron.indexOf("function dismissPageOverlay()"));
+  assert.doesNotMatch(caretCode, /backdrop-filter|__tweb_ime__|paintNow\(/);
 });
 
 // A renderer crash reloads the page and it paints again — but the reload's preload sometimes
@@ -1814,18 +1794,16 @@ test("leaving a mode re-reports the caret", () => {
   assert.match(normal, /lastCaretReport = null;/);
 });
 
-// The slot reserves cells past the caret and paints over them. At the end of a field that is
-// empty space; anywhere else it is the page's own text, three cells of it blurred out.
-test("the IME slot is withheld when the caret is not at the end", () => {
-  assert.match(electron, /const slot = point && caretAtContentEnd\(\)/);
+test("IME follows the web caret when editing inside existing text", () => {
+  assert.match(electron, /if \(point && caretAtContentEnd\(\)\) point = imeSlotPosition\(point\) \?\? point;/);
   const helper = electron.slice(electron.indexOf("  function caretAtContentEnd()"),
     electron.indexOf("  function reportCaret()"));
   // Measured from `selectionStart`, which is where the caret is drawn. Shift+Home leaves
   // `selectionEnd` at the far end of the text, so asking it said "at the end" while the
-  // caret sat in front of everything — the reported smear.
+  // caret sat in front of everything.
   assert.match(helper, /const start = element\.selectionStart/);
   assert.match(helper, /!value\.slice\(start\)\.trim\(\)/);
-  // A range selection is never a place to compose: the next character replaces it.
+  // The next character replaces a range selection from its start.
   assert.match(helper, /if \(\(element\.selectionEnd \?\? start\) !== start\) return false;/);
   assert.match(helper, /if \(!selection\.isCollapsed\) return false;/);
   // contentEditable has no value, so the range from the caret to the end of the host is it.
@@ -1833,21 +1811,9 @@ test("the IME slot is withheld when the caret is not at the end", () => {
 
 });
 
-// Composition is never signalled to this preload — preedit happens in the terminal and only
-// committed text arrives — so the slot is painted for as long as a field has FOCUS rather than
-// while something is being composed. In an empty field that covers the placeholder: reported on
-// a Google Drive search whose "Search your Google Drive Docs" read as "arch your Google Drive
-// Docs", the first two glyphs blurred out under cells reserved for a composition that had not
-// started.
-//
-// Verified with the real preload in a real window: empty field -> no slot, one character typed
-// -> slot, cleared -> no slot, and the same for an empty contenteditable.
-test("the IME slot is withheld in an empty field", () => {
+test("IME follows the web caret in empty fields", () => {
   const helper = electron.slice(electron.indexOf("  function caretAtContentEnd()"),
     electron.indexOf("  function reportCaret()"));
-  // Nothing is lost by withholding it: the slot exists to keep page glyphs from being legible
-  // under preedit, and an empty field has no glyphs to hide. The placeholder is the prompt
-  // telling the user what to type, not text they are composing over.
   assert.match(helper, /if \(!value\) return false;/);
   // The check has to come AFTER the range-selection guard and BEFORE the trailing-text test,
   // or an empty field falls through to `!"".slice(0).trim()` — which is true, which is the bug.

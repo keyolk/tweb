@@ -94,7 +94,7 @@
       "max": 40,
       "env": "TWEB_IME_SLOT_CELLS",
       "applies": "live",
-      "description": "Width in cells of the box an IME composition is drawn in."
+      "description": "Minimum free cells after the caret to keep IME composition on the same row."
     },
     {
       "key": "search.engine",

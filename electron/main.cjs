@@ -7675,11 +7675,8 @@ function unparkTerminalCaret() {
   try { paneWrite(unparkSequence()); } catch (error) { void error; }
 }
 
-// The page draws the IME composition surface on the cell grid, which only main can measure: the
-// image fills the pane's cell box exactly, so a cell is the logical content size
-// over the cell count — in CSS pixels once the zoom factor is divided out.
-// `ime.slot_cells` (default 3). A Korean preedit is one syllable, which is two cells wide; the
-// third is slack. Longer preedits (Japanese, pinyin) want a wider surface — hence the setting.
+// preload가 조합 위치를 셀에 맞출 수 있도록 main이 pane 크기와 확대율을 CSS 픽셀로 변환한다.
+// ime.slot_cells는 현재 줄에서 조합을 시작하는 데 필요한 여유 셀 수다.
 
 function cellMetrics() {
   if (!currentFrames().viewport || !currentWindows().win || currentWindows().win.isDestroyed()) return null;
