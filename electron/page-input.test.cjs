@@ -305,7 +305,7 @@ test("a page cannot resize or move its own window", () => {
 // paints at deviceScaleFactor 1, so a popup's frames are scaled to the pane rather than dropped.
 test("a popup's frames are scaled to the pane instead of dropped", () => {
   const adopt = body('onContents("did-create-window", (child, details) => {', 'onContents("did-start-navigation"');
-  assert.match(adopt, /popupTabs\.add\(child\);\s*adoptTab\(child/);
+  assert.match(adopt, /popupTabs\.add\(child\);[^]*?\n\s*adoptTab\(child/);
   const queue = body("function queueFrame(tab, image", "function repaintActiveTab");
   const scaled = queue.indexOf("image.resize(");
   const dropped = queue.indexOf("tweb: frame dropped");
@@ -313,6 +313,29 @@ test("a popup's frames are scaled to the pane instead of dropped", () => {
   assert.match(queue, /popupTabs\.has\(tab\)/);
   // The damage rect is in the popup's pixels, so a scaled frame goes out whole.
   assert.match(queue, /dirty = null;/);
+});
+
+// Electron 43 never paints a popup whose first page shares its opener's renderer (0x0, no
+// `paint`): Naver Pay's password keypad. Its first navigation is stopped and issued again from a
+// committed about:blank, which gives the page a widget of its own. See popup-fresh-document.cjs.
+test("a same-site popup loads its first page over a fresh document", () => {
+  const adopt = body('onContents("did-create-window", (child, details) => {', 'onContents("did-start-navigation"');
+  // Armed before the popup's first navigation starts, which is after this handler returns.
+  assert.match(adopt, /if \(popupNeedsFreshDocument\(details\)\) loadPopupOverFreshDocument\(child, details\);\s*adoptTab\(child/);
+  const load = body("function loadPopupOverFreshDocument(", "\n}\n");
+  const stopped = load.indexOf("event.preventDefault()");
+  const blank = load.indexOf('retryLoad(() => contents.loadURL("about:blank")');
+  const again = load.indexOf("contents.loadURL(url, options)");
+  assert.match(load, /contents\.on\("will-frame-navigate", intercept\)/);
+  assert.ok(stopped !== -1 && stopped < blank && blank < again,
+    "the first navigation is stopped, about:blank commits, then the same URL loads");
+  // Only the page window.open asked for: anything else may carry a body.
+  assert.match(load, /if \(event\.url !== url\) return;/);
+  // One shot: the popup's later navigations are its own.
+  assert.match(load, /contents\.off\("will-frame-navigate", intercept\)/);
+  // The referrer goes along, and the about:blank entry does not stay in Back.
+  assert.match(load, /httpReferrer: referrer/);
+  assert.match(load, /removeEntryAtIndex\(0\)/);
 });
 
 test("pointer input lands on the popup's real size, not the pane's", () => {
