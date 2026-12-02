@@ -1,0 +1,6 @@
+<!doctype html><html><head><title>opener</title></head><body>
+<!-- bench/popup-viewport.py: a sized window.open keeps its opener; the popup posts back. -->
+<button id="sized" onclick="window.popup = window.open('/popup-page.html', 'pw', 'width=400,height=600')">sized</button>
+<div id="result">none</div>
+<script>addEventListener('message', (e) => { document.getElementById('result').textContent = 'got:' + e.data; });</script>
+</body></html>

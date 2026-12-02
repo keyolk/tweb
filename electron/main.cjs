@@ -180,6 +180,7 @@ const { paneFrameFileList, runTeardown } = require("./teardown.cjs");
 const { remoteNetwork, remoteProfileDir, proxyConfig } = require("./remote-network.cjs");
 const { handleFileRequest } = require("./markdown-page.cjs");
 const { transparentPages, transparentWindowOptions } = require("./transparent-pages.cjs");
+const { popupNeedsFreshDocument, retryLoad } = require("./popup-fresh-document.cjs");
 const {
   parseControlLine, resolveTarget, formatOutbound, keyboardRestoreEvent,
 } = require("./pane-control.cjs");
@@ -2939,6 +2940,11 @@ function renderedFrameSize(vp) {
 //
 // Since the popup cannot be resized, its frames are scaled to the pane instead, and input is
 // mapped onto the size the popup really has.
+//
+// Worse than a stuck size: a popup whose first page is on its opener's site has no size at all
+// and never paints (0x0, `paint` silent) until it leaves that first document. Naver Pay's
+// password keypad opens that way. `loadPopupOverFreshDocument` covers it; the measurements are
+// in popup-fresh-document.cjs.
 const popupTabs = new WeakSet();
 const popupWindowSizes = new WeakMap();
 
@@ -2946,6 +2952,48 @@ const popupWindowSizes = new WeakMap();
 /// `tab`: the pane's logical size, or for a popup the size it was stuck at.
 function tabLogicalSize(tab, vp) {
   return (tab && popupWindowSizes.get(tab)) || logicalContentSize(vp);
+}
+
+/// Loads a same-site popup's first page over a committed `about:blank` instead of over the
+/// initial empty document, so the page gets a widget that paints (see popup-fresh-document.cjs).
+///
+/// Armed from `did-create-window`, which Electron emits before the popup's first navigation
+/// starts. That navigation is stopped in `will-frame-navigate` and issued again from
+/// `about:blank` with the same referrer, so the page is fetched once. The `about:blank` load can
+/// lose a race with the cancelled navigation, hence `retryLoad`. The `about:blank` entry is
+/// dropped from the popup's history once the page commits, or Back would land on it.
+function loadPopupOverFreshDocument(child, { url, referrer }) {
+  const contents = child.webContents;
+  const intercept = (event) => {
+    if (!event.isMainFrame || event.isSameDocument) return;
+    contents.off("will-frame-navigate", intercept);
+    // Not the page `window.open` asked for: the opener navigated the popup elsewhere before it
+    // loaded, and that navigation may carry a body this cannot replay.
+    if (event.url !== url) return;
+    event.preventDefault();
+    if (debugLogging) console.error(`tweb: popup first load over a fresh document ${url}`);
+    const options = referrer && referrer.url ? { httpReferrer: referrer } : {};
+    retryLoad(() => contents.loadURL("about:blank"), { gone: () => contents.isDestroyed() })
+      .then(() => {
+        if (contents.isDestroyed()) return undefined;
+        contents.once("did-navigate", () => {
+          try {
+            const history = contents.navigationHistory;
+            if (history.length() > 1 && history.getEntryAtIndex(0)?.url === "about:blank") {
+              history.removeEntryAtIndex(0);
+            }
+          } catch (error) {
+            if (debugLogging) console.error(`tweb: popup history trim failed: ${error.message}`);
+          }
+        });
+        return contents.loadURL(url, options);
+      })
+      .catch((error) => {
+        // ERR_ABORTED here is the page moving on (a client-side redirect) before its load ended.
+        if (debugLogging) console.error(`tweb: popup fresh load: ${error.message}`);
+      });
+  };
+  contents.on("will-frame-navigate", intercept);
 }
 
 /// Records the size a popup's renderer really has. `outerWidth` is the frameless window's size in
@@ -9295,6 +9343,7 @@ function configureTab(tab, initialZoomFactor = paneZoomFactor()) {
       if (debugLogging) console.error(`tweb: popup sizing failed: ${error.message}`);
     }
     popupTabs.add(child);
+    if (popupNeedsFreshDocument(details)) loadPopupOverFreshDocument(child, details);
     adoptTab(child, details.url || want?.url || "about:blank", want ? want.activate : true);
   });
 

@@ -257,6 +257,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../../electron/transparent-pages.cjs"),
     ),
     (
+        "popup-fresh-document.cjs",
+        include_str!("../../../electron/popup-fresh-document.cjs"),
+    ),
+    (
         "float-display.cjs",
         include_str!("../../../electron/float-display.cjs"),
     ),
