@@ -163,6 +163,9 @@ pub fn run() {
         .iter()
         .map(|(_, base)| crate::raw_kitty_delete(*base))
         .collect();
+    // Past this tmux, but not past a laptop tmux its clients may run in (`outer_tmux`).
+    let delete =
+        crate::outer_tmux::passthrough(&delete, false, crate::outer_tmux::current().as_ref());
     for tty in tmux_lines(&["list-clients", "-F", "#{client_tty}"]).unwrap_or_default() {
         if let Ok(mut client) = std::fs::OpenOptions::new().write(true).open(&tty) {
             let _ = client.write_all(delete.as_bytes());

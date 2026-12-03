@@ -95,8 +95,28 @@ it reports each of the points below.
   terminal does not answer, set it yourself: `TWEB_CELL_SIZE=18x36` (device pixels per cell).
 - **tmux.** Run `tweb doctor --fix` on the remote machine for its tmux settings (passthrough,
   extended keys; tmux 3.4 is fine). Ghostty's own settings live on your laptop — run
-  `tweb doctor --fix` there for those. Connect from the terminal straight into the remote tmux: a
-  second tmux on the laptop in between is not supported.
+  `tweb doctor --fix` there for those.
+- **A tmux on the laptop too.** Ghostty → laptop tmux → `warren ssh` → remote tmux → tweb works,
+  given three things. Both tmuxes need passthrough (`allow-passthrough all` on the laptop, which
+  `tweb doctor --fix` sets there; `on` or `all` on the remote). And tweb has to know where the
+  laptop pane is, because nothing on the remote machine can see the laptop tmux: `warren ssh`
+  writes `~/.warren/outer-tmux` on the remote machine while your terminal is in tmux, and removes
+  it when it ends.
+
+  ```json
+  {"left":12,"top":1,"visible":true,"at":1796313568}
+  ```
+
+  `left`/`top` are the laptop pane's `pane_left`/`pane_top` (0-based cells), `visible` whether
+  that pane is on screen (its window active in an attached session, not hidden by a zoomed pane),
+  and `at` the Unix time of the last write — rewrite it at least every 20s, or tweb ignores the file
+  after 60s. Any other setup can write the same file by hand or from a tmux hook;
+  `TWEB_OUTER_TMUX_FILE` names another path, and `TWEB_OUTER_TMUX=0` turns all of this off.
+  With the file present, every graphics sequence is wrapped once per tmux and addressed on the
+  laptop terminal's screen, frames go inline as over SSH, and a laptop pane that is not on screen
+  gets no frames until it is shown again. `tweb doctor` and `tweb diag` say which laptop pane
+  they found. Asking the terminal for its cell size through both tmuxes may get no answer; set
+  `TWEB_CELL_SIZE` then.
 - **macOS-only parts.** `--engine webkit` (WKWebView) is refused on Linux, and the Chrome engine and
   `tweb chrome` handoff assume a local desktop Chrome.
 

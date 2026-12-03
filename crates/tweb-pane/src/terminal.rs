@@ -257,10 +257,14 @@ pub fn learn_cell_size() -> Option<(f64, f64)> {
         return None;
     }
     let in_tmux = std::env::var_os("TMUX").is_some();
-    let response = if in_tmux {
+    // A laptop tmux in between (`outer_tmux`) is one more wrap. Its reply crosses that tmux and the
+    // network on the way back, and may not come at all — the deadline ends the wait, `None` follows,
+    // and the pane keeps the sizes it had (`TWEB_CELL_SIZE` is the way to give it one).
+    let outer = crate::outer_tmux::current();
+    let response = if in_tmux || outer.is_some() {
         query_until(
-            b"\x1bPtmux;\x1b\x1b[16t\x1b\\",
-            std::time::Duration::from_millis(800),
+            crate::outer_tmux::passthrough("\x1b[16t", in_tmux, outer.as_ref()).as_bytes(),
+            std::time::Duration::from_millis(if outer.is_some() { 1500 } else { 800 }),
             |reply| cell_size_reply(reply).is_some(),
         )
     } else {
@@ -708,7 +712,9 @@ fn parse_pixel_probe(response: &[u8]) -> PixelProbe {
 pub fn probe_graphics_support() -> crate::graphics::GraphicsSupport {
     use crate::graphics::GraphicsSupport;
 
-    if std::env::var_os("TMUX").is_some() {
+    // A laptop tmux (`outer_tmux`) answers DA1 itself and swallows the graphics reply exactly like
+    // a local one, so a bare tty under it is no more a bare tty than a tmux pane is.
+    if std::env::var_os("TMUX").is_some() || crate::outer_tmux::current().is_some() {
         return GraphicsSupport::Unknown;
     }
     // A one-pixel RGB payload: `a=q` validates and answers without storing an image, so
