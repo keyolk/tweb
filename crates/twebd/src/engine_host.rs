@@ -75,9 +75,11 @@ pub fn prune_starts(recent_starts_ms: &[u64], now_ms: u64) -> Vec<u64> {
 
 /// How long the daemon waits for an engine to declare itself a pane host.
 ///
-/// Generous rather than tight: this is Electron reaching `app.whenReady()` on a cold start, and a
-/// timeout that fired on a slow machine would fall an otherwise-working setup back to per-pane
-/// engines. Falling back is safe, so being wrong in that direction only costs the memory win.
+/// Generous rather than tight: this is Electron reaching `app.whenReady()` on a cold start. A
+/// timeout is not a verdict on the build, though: frontends no longer fall back to an engine of
+/// their own (it would share the daemon's profile), they wait and ask again. So a start that ran
+/// out this clock is a [`StartFailure::Retryable`], and the next request tries again within
+/// [`CRASH_BUDGET`].
 pub const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The engine's stdout, line by line.
@@ -153,10 +155,26 @@ pub enum EngineState {
     },
     /// Started and gone, but startable again.
     Stopped,
-    /// Past the crash budget, or never startable on this machine.
+    /// The last start did not reach `READY`, or the starts are over [`CRASH_BUDGET`] for now. The
+    /// next request starts it again once the budget allows.
+    Failed {
+        reason: String,
+    },
+    /// Never startable with this launcher: no executable, not an engine app, no sandbox, or an
+    /// engine that speaks another host protocol.
     Unavailable {
         reason: String,
     },
+}
+
+/// Why a start did not produce a hosting engine, and whether trying again can change that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartFailure {
+    /// The same engine app can succeed next time: it was slow, it crashed, or it could not be
+    /// spawned right now.
+    Retryable(String),
+    /// Starting this engine app again gives the same answer.
+    Permanent(String),
 }
 
 impl std::fmt::Display for EngineState {
@@ -165,6 +183,7 @@ impl std::fmt::Display for EngineState {
             Self::Idle => write!(f, "idle"),
             Self::Running { pid } => write!(f, "running (pid {pid})"),
             Self::Stopped => write!(f, "stopped"),
+            Self::Failed { reason } => write!(f, "failed, will retry: {reason}"),
             Self::Unavailable { reason } => write!(f, "unavailable: {reason}"),
         }
     }
@@ -336,7 +355,10 @@ impl EngineHost {
                         "the hosted engine failed {CRASH_BUDGET} times in {}s",
                         CRASH_WINDOW_MS / 1000
                     );
-                    inner.state = EngineState::Unavailable {
+                    // Refused for now, not for the daemon's life: the window slides, and a
+                    // request after it starts the engine again. A permanent refusal here left
+                    // every pane waiting on a daemon that would never try again (2026-12-03).
+                    inner.state = EngineState::Failed {
                         reason: reason.clone(),
                     };
                     return Err(reason);
@@ -348,15 +370,30 @@ impl EngineHost {
             }
         };
         if needs_start {
-            if let Err(reason) = self.clone().spawn_engine().await {
-                // An engine that started but cannot host is worse than none at all: it holds a
-                // browser runtime while every pane waits for frames it will not produce. Marking
-                // the host unavailable is what turns the next pane's request into a refusal, and a
-                // refusal is a pane that spawns its own engine and works.
-                self.inner.lock().state = EngineState::Unavailable {
-                    reason: reason.clone(),
-                };
-                return Err(reason);
+            // The failed engine is already killed by `spawn_engine`; what is left to decide is
+            // whether the next request may start another.
+            //
+            // It used to be "never", for every failure. That was right while a refused pane
+            // started an engine of its own. Frontends now wait instead (a second engine on the
+            // daemon's profile splits Chromium's storage), so a permanent refusal turned one
+            // slow start into a pane that said "Trying again in 2s" forever. Measured
+            // 2026-12-03: the hosted engine crashed, the next start missed READY_TIMEOUT under
+            // load, and every pane — the visual brief among them — stayed blank until a manual
+            // `tweb daemon restart`, whose engine then answered READY in 0.5s.
+            match self.clone().spawn_engine().await {
+                Ok(()) => {}
+                Err(StartFailure::Retryable(reason)) => {
+                    self.inner.lock().state = EngineState::Failed {
+                        reason: reason.clone(),
+                    };
+                    return Err(reason);
+                }
+                Err(StartFailure::Permanent(reason)) => {
+                    self.inner.lock().state = EngineState::Unavailable {
+                        reason: reason.clone(),
+                    };
+                    return Err(reason);
+                }
             }
         }
         Ok(())
@@ -409,16 +446,21 @@ impl EngineHost {
     /// checked for them started a perfectly healthy single-pane engine which opened its own default
     /// page, painted into the pipe, and left the requesting pane blank forever — with no failure
     /// anywhere to trigger a fallback. An engine that answers `READY` has run the code; an engine
-    /// that does not is killed here and every pane falls back to spawning its own, which works.
-    async fn spawn_engine(self: Arc<Self>) -> std::result::Result<(), String> {
-        let mut child = start_process(&self.launcher).map_err(|err| err.to_string())?;
+    /// that does not is killed here.
+    ///
+    /// Only a wrong protocol version is [`StartFailure::Permanent`]: that engine app answers the
+    /// same way every time. Silence and an early exit are not evidence of the build — a crash or
+    /// a loaded machine produce both — so they are retryable within the crash budget.
+    async fn spawn_engine(self: Arc<Self>) -> std::result::Result<(), StartFailure> {
+        let mut child = start_process(&self.launcher)
+            .map_err(|err| StartFailure::Retryable(err.to_string()))?;
         let pid = child.id().unwrap_or(0);
         let stdout = child.stdout.take();
         let stdin = child.stdin.take();
 
         let Some(stdout) = stdout else {
             let _ = child.kill().await;
-            return Err("engine has no stdout".to_string());
+            return Err(StartFailure::Retryable("engine has no stdout".to_string()));
         };
         let mut lines = BufReader::new(stdout).lines();
         let ready = tokio::time::timeout(READY_TIMEOUT, wait_for_ready(&mut lines)).await;
@@ -426,21 +468,23 @@ impl EngineHost {
             Ok(Some(protocol)) if protocol == crate::protocol::PROTOCOL_VERSION => {}
             Ok(Some(protocol)) => {
                 let _ = child.kill().await;
-                return Err(format!(
+                return Err(StartFailure::Permanent(format!(
                     "engine speaks host protocol {protocol}, daemon speaks {}",
                     crate::protocol::PROTOCOL_VERSION
-                ));
+                )));
             }
             Ok(None) => {
                 let _ = child.kill().await;
-                return Err("engine exited before declaring itself a pane host".to_string());
+                return Err(StartFailure::Retryable(
+                    "engine exited before declaring itself a pane host".to_string(),
+                ));
             }
             Err(_) => {
                 let _ = child.kill().await;
-                return Err(format!(
-                    "engine did not declare itself a pane host within {}ms — it is a build without multipane hosting",
+                return Err(StartFailure::Retryable(format!(
+                    "engine did not declare itself a pane host within {}ms — a slow start, or a build without multipane hosting",
                     READY_TIMEOUT.as_millis()
-                ));
+                )));
             }
         }
 
@@ -922,9 +966,111 @@ mod tests {
             error.contains("did not declare itself a pane host"),
             "the refusal has to name the cause: {error}"
         );
-        // And it stays refused, so the next pane does not pay for another ten-second start.
-        assert!(!host.can_host());
         assert_eq!(host.hosted_pane_count(), 0);
+        // Refused for this request only: silence is what a slow start looks like too, and the
+        // frontend waits for this daemon rather than starting its own engine.
+        assert!(matches!(host.state(), EngineState::Failed { .. }));
+        assert!(host.can_host());
+    }
+
+    /// A stand-in engine that exits before `READY` on its first start and hosts on every start
+    /// after, counting starts in `starts`.
+    fn engine_that_fails_once(name: &str) -> (Launcher, PathBuf) {
+        let starts = tempdir().join(format!("{name}-starts"));
+        let _ = std::fs::remove_file(&starts);
+        let launcher = fake_engine(
+            name,
+            &format!(
+                "#!/bin/sh\nif [ ! -e '{starts}' ]; then echo start >> '{starts}'; exit 3; fi\n\
+                 echo start >> '{starts}'\necho 'READY {}'\nwhile IFS= read -r line; do :; done\n",
+                crate::protocol::PROTOCOL_VERSION,
+                starts = starts.display(),
+            ),
+        );
+        (launcher, starts)
+    }
+
+    // 2026-12-03. The hosted engine crashed; the next start missed READY_TIMEOUT on a loaded
+    // machine, and the host was marked unavailable for the daemon's whole life. Frontends do not
+    // fall back (a second engine would share the profile), so every pane — the visual brief among
+    // them — printed "Trying again in 2s" forever while the daemon refused without trying. A
+    // manual `tweb daemon restart` started an engine that answered in 0.5s.
+    #[tokio::test]
+    async fn a_start_that_failed_is_tried_again_by_the_next_request() {
+        let (launcher, starts) = engine_that_fails_once("retry-after-failure");
+        let host = Arc::new(EngineHost::new(launcher));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        host.open(key(), tx, &open_request(), 0)
+            .await
+            .expect_err("the first start exits before READY");
+        assert!(matches!(host.state(), EngineState::Failed { .. }));
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        host.open(key(), tx, &open_request(), 2_000)
+            .await
+            .expect("the next request starts the engine again and is hosted");
+        assert!(matches!(host.state(), EngineState::Running { .. }));
+        assert_eq!(host.hosted_pane_count(), 1);
+        let started = std::fs::read_to_string(&starts).expect("the engine ran");
+        assert_eq!(started.lines().count(), 2);
+    }
+
+    // The budget still bounds a broken engine: three starts inside the window, then refusals that
+    // start nothing — until the window slides past them, because a refusal for the daemon's life
+    // is the hang above with a longer fuse.
+    #[tokio::test]
+    async fn failed_starts_past_the_budget_wait_for_the_window_instead_of_ending_hosting() {
+        let starts = tempdir().join("budget-starts");
+        let _ = std::fs::remove_file(&starts);
+        let host = Arc::new(EngineHost::new(fake_engine(
+            "budget",
+            &format!("#!/bin/sh\necho start >> '{}'\nexit 3\n", starts.display()),
+        )));
+        let count = || {
+            std::fs::read_to_string(&starts)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+        for at in [0, 1_000, 2_000] {
+            host.prewarm(at).await.expect_err("this engine never hosts");
+        }
+        assert_eq!(count(), CRASH_BUDGET);
+
+        let error = host.prewarm(3_000).await.expect_err("over budget");
+        assert!(error.contains("failed 3 times"), "{error}");
+        assert_eq!(count(), CRASH_BUDGET, "over budget, nothing is started");
+        assert!(host.can_host(), "over budget is a pause, not the end");
+
+        host.prewarm(CRASH_WINDOW_MS + 1_000)
+            .await
+            .expect_err("still broken");
+        assert_eq!(
+            count(),
+            CRASH_BUDGET + 1,
+            "after the window it is started again"
+        );
+    }
+
+    // The one failure that is about the build rather than the moment: the same engine app gives
+    // the same wrong version every time, so it is not started again.
+    #[tokio::test]
+    async fn an_engine_on_another_host_protocol_is_not_started_again() {
+        let starts = tempdir().join("protocol-starts");
+        let _ = std::fs::remove_file(&starts);
+        let host = Arc::new(EngineHost::new(fake_engine(
+            "protocol",
+            &format!(
+                "#!/bin/sh\necho start >> '{}'\necho 'READY {}'\nwhile IFS= read -r line; do :; done\n",
+                starts.display(),
+                crate::protocol::PROTOCOL_VERSION + 1,
+            ),
+        )));
+        let error = host.prewarm(0).await.expect_err("wrong protocol");
+        assert!(error.contains("host protocol"), "{error}");
+        assert!(!host.can_host());
+        host.prewarm(1_000).await.expect_err("still refused");
+        let started = std::fs::read_to_string(&starts).expect("the engine ran");
+        assert_eq!(started.lines().count(), 1, "refused without a second start");
     }
 
     // The first pane after a restart used to pay for the engine start. Prewarmed, the engine is
@@ -958,7 +1104,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_prewarm_that_cannot_start_leaves_the_host_refusing_with_the_reason() {
+    async fn a_prewarm_that_cannot_start_reports_the_reason_and_leaves_the_host_retryable() {
         let host = Arc::new(EngineHost::new(fake_engine(
             "prewarm-silent",
             "#!/bin/sh\nexit 3\n",
@@ -968,7 +1114,12 @@ mod tests {
             .await
             .expect_err("an engine that exits cannot host");
         assert!(error.contains("exited before declaring"), "{error}");
-        assert!(!host.can_host());
+        assert!(
+            host.state().to_string().contains("exited before declaring"),
+            "status carries the reason: {}",
+            host.state()
+        );
+        assert!(host.can_host());
     }
 
     // 2026-11-23: every `cargo test` truncated the person's engine-hosted.log, because the stand-in
