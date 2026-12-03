@@ -791,18 +791,15 @@ inserted as typed without conversion.
 IME composition is handled by the terminal emulator rather than the browser, and the syllable being
 composed is drawn at the **terminal cursor position**. The terminal and the page use different fonts and
 coordinate spaces, and preedit text is never delivered over the PTY, so the two cannot be overlaid as
-if they were the same glyph. Instead TWeb reserves a composition area — 3 cells by default — starting
-right after the web caret and parks the terminal cursor on its first cell. That area finds the nearest
-opaque background color from the input element and uses it semi-transparently, drawing no boundary and
-no shadow, so it reads as natural padding in the input field rather than as a separate box covering page
-text. The width is configurable via `TWEB_IME_SLOT_CELLS`.
+if they were the same glyph. At the end of the text, TWeb parks the hidden terminal cursor on a cell
+boundary after the web caret. The terminal draws preedit only during composition, leaving the
+browser's text visible at full contrast during ordinary typing. `TWEB_IME_SLOT_CELLS` controls how
+many cells must fit after the caret and defaults to 3.
 
-The cursor is requested as a bar (`DECSCUSR 6`) rather than a block. A block covers its own cell and
-hides the page's input cursor along with the character next to it. The composition area is aligned to
-cell boundaries, and the row uses the cell nearest the caret. When there is not enough room to the
-right, it moves to the adjacent terminal row rather than covering earlier characters on the same line.
-Cell size is computed from the pane geometry and the browser zoom, so the area and cursor position are
-recomputed after zoom, pane resize and tab switches.
+The page draws its own caret. The terminal aligns composition to the cell nearest that caret. When
+there is insufficient room to the right, composition moves to an adjacent terminal row. TWeb uses the
+pane geometry and browser zoom to recompute the cursor position after zoom, pane resize and tab
+switches.
 
 Since it is the emulator that draws the terminal cursor and the composition preview, the font size and
 color follow the terminal settings rather than the page. It will not match the page font exactly, but

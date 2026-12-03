@@ -3050,75 +3050,14 @@ installPrintShim();
   // under the browser image. Report where the web caret is and let the main
   // process park the terminal cursor there.
   //
-  // Two renderers cannot be aligned: the terminal draws preedit in its own font on
-  // the cell grid, the page draws text in its font at arbitrary offsets, and we
-  // never learn the preedit text (it is not sent over the pty) so we cannot draw it
-  // ourselves. Give it a place of its own instead — a surface snapped to the cell grid
-  // just past the caret, with the (hidden) terminal cursor parked on its first cell. The
-  // composition then lands inside the surface, never on top of page glyphs, and reads
-  // as the terminal surface it is.
+  // PTY에는 조합 중인 글자나 조합 시작 신호가 오지 않는다. 페이지에 레이어를
+  // 그리면 평소에도 글자가 흐려질 수 있으므로 터미널 커서 위치만 보고한다.
   let lastCaretReport = "";
   let cellMetrics = null;
-  let imeSlotHost = null;
-  let imeSlotBox = null;
-  let imeSlotKey = "";
-
-  function ensureImeSlot() {
-    if (imeSlotHost?.isConnected) return;
-    const host = document.createElement("div");
-    host.id = "__tweb_ime__";
-    host.style.cssText = "position:fixed;left:0;top:0;z-index:2147483644;pointer-events:none";
-    const shadow = host.attachShadow({ mode: "closed" });
-    const box = document.createElement("div");
-    // No border or shadow: this should read as a little clearing in the input's
-    // own surface, not as a second UI component sitting on top of it.
-    //
-    // The blur stays, and the alpha is what came down instead. Composition is not
-    // signalled to this preload at all — preedit happens in the terminal and only
-    // committed text reaches the page — so the slot is painted for as long as a field has
-    // focus, not while something is being composed. At `.76` that read as an opaque block
-    // sitting in a search box nobody had typed in yet. But the blur is doing the job the
-    // alpha cannot: it is what keeps page glyphs from being legible UNDER the preedit, and
-    // a lower alpha needs it more, not less. Removing it was tried and the regression test
-    // for this surface caught it.
-    box.style.cssText = ["position:fixed", "box-sizing:border-box", "border-radius:2px",
-      "background:transparent", "backdrop-filter:blur(1.5px)"].join(";");
-    shadow.append(box);
-    document.documentElement.append(host);
-    imeSlotHost = host;
-    imeSlotBox = box;
-  }
-
-  function removeImeSlot() {
-    imeSlotHost?.remove();
-    imeSlotHost = null;
-    imeSlotBox = null;
-  }
-
-  function imeSurfaceColor() {
-    let element = activeElement();
-    while (isElement(element)) {
-      const values = getComputedStyle(element).backgroundColor.match(/[\d.]+/g)?.map(Number) || [];
-      const alpha = values.length > 3 ? values[3] : 1;
-      if (values.length >= 3 && alpha > 0.05) {
-        // Reuse the input surface's hue, at an alpha that hides the page glyphs a
-        // composition would otherwise be read against WITHOUT announcing itself. It was
-        // `.76`, chosen against the composition case alone — but the slot is up whenever a
-        // field has focus, so that value spent its budget on the case that is rare and paid
-        // for it in the case that is constant.
-        return `rgba(${Math.round(values[0])},${Math.round(values[1])},${Math.round(values[2])},.42)`;
-      }
-      const root = element.getRootNode();
-      element = element.parentElement || (root instanceof ShadowRoot ? root.host : null);
-    }
-    return matchMedia("(prefers-color-scheme: dark)").matches
-      ? "rgba(24,24,27,.42)"
-      : "rgba(255,255,255,.42)";
-  }
 
   // Where composition should appear, in cell-grid coordinates: the page image fills
   // the pane's cell box exactly, so CSS (0,0) is the grid origin.
-  function imeSlotRect(caret) {
+  function imeSlotPosition(caret) {
     const cell = cellMetrics;
     if (!cell || !(cell.width > 0) || !(cell.height > 0) || !topFrame) return null;
     const columns = Math.max(1, cell.columns || 3);
@@ -3131,43 +3070,13 @@ installPrintShim();
     const lastRow = Math.max(0, Math.floor((innerHeight - cell.height) / cell.height) * cell.height);
     let top = Math.min(lastRow,
       Math.max(0, Math.round((middle - cell.height / 2) / cell.height) * cell.height));
-    let wrapped = false;
     if (left + width > innerWidth) {
       // Never move the slot backward over text on the caret's line. Prefer the next
       // terminal row; at the bottom edge use the previous one instead.
       top = top + cell.height <= lastRow ? top + cell.height : Math.max(0, top - cell.height);
       left = 0;
-      wrapped = true;
     }
-    // On the caret's row, draw over the union of the cell and page line box so the
-    // surface does not hang below the text it belongs to. A wrapped surface is deliberately
-    // separate and stays exactly one cell high.
-    const lineTop = wrapped ? top : Math.min(top, caret.y);
-    const lineBottom = wrapped ? top + cell.height
-      : Math.max(top + cell.height, caret.y + (caret.height || cell.height));
-    return { left, top, width, height: cell.height, lineTop, lineBottom };
-  }
-
-  function updateImeSlot(rect) {
-    const surface = rect ? imeSurfaceColor() : "";
-    const key = rect ? `${rect.left},${rect.lineTop},${rect.width},${rect.lineBottom},${surface}` : "";
-    if (key === imeSlotKey && Boolean(rect) === Boolean(imeSlotHost?.isConnected)) return;
-    imeSlotKey = key;
-    if (!rect) {
-      removeImeSlot();
-    } else {
-      ensureImeSlot();
-      // Match the reserved cells exactly. Extra padding would turn the translucent
-      // clearing back into a visible surface and could cover the preceding page glyph.
-      imeSlotBox.style.left = `${rect.left}px`;
-      imeSlotBox.style.top = `${rect.lineTop}px`;
-      imeSlotBox.style.width = `${rect.width}px`;
-      imeSlotBox.style.height = `${rect.lineBottom - rect.lineTop}px`;
-      imeSlotBox.style.background = surface;
-    }
-    // The frame clock may have dropped to its idle rate, and a surface that appears
-    // a quarter second after the caret moved reads as lag.
-    paintNow();
+    return { x: left, y: top, height: cell.height };
   }
 
   // The box of the character a collapsed range sits in front of.
@@ -3387,49 +3296,21 @@ installPrintShim();
     return { left: rect.left, top: rect.top, height: Number.isFinite(lineHeight) ? lineHeight : rect.height };
   }
 
-  // The slot reserves cells PAST the caret and paints over them, which is right where a
-  // preedit lands — and right on top of real text whenever the caret is not at the end.
-  // Typing at the end is the overwhelming case (and the only one an IME preedit normally
-  // happens in), so the surface is withheld rather than allowed to smear three cells of the
-  // page. Reported after Home and Cmd-Left started putting the caret in front of text a
-  // person could still read: `asdfasdf` came back with its first cells blurred out.
-  //
-  // Trailing whitespace does not count as content — a preedit over a run of spaces hides
-  // nothing worth keeping.
+  // 끝에서 입력할 때만 조합 위치를 빈 셀로 옮긴다. 본문 중간이나 선택 영역에서
+  // 편집할 때는 웹 커서가 가리키는 위치를 따른다.
   function caretAtContentEnd() {
     const element = activeElement();
     if (!isElement(element)) return false;
     if (isTag(element, "input", "textarea")) {
       const value = element.value ?? "";
       const start = element.selectionStart ?? value.length;
-      // A range selection is never a place to compose: the next character replaces it, and
-      // the surface would sit on the highlight. `selectionEnd` is also the wrong end to ask
-      // about — Shift+Home leaves it at the far end of the text while the caret is drawn at
-      // `selectionStart`, so measuring from it said "at the end" while the caret sat in
-      // front of everything. That is the reported smear: three cells of `asdfasdf` blurred
-      // out, immediately right of a caret at position 0.
+      // Shift+Home 뒤에도 selectionEnd는 값의 끝에 있으므로 선택 범위를 먼저 확인한다.
       if ((element.selectionEnd ?? start) !== start) return false;
-      // An empty field is not a place to compose either, and reserving cells in one is pure
-      // loss. Composition is never signalled to this preload — preedit happens in the
-      // terminal and only committed text arrives — so the slot is painted for as long as a
-      // field has focus rather than while something is being composed. In an EMPTY field
-      // that means it covers the placeholder of a search box nobody has typed in: reported
-      // on a Google Drive search whose "Search your Google Drive Docs" read as "arch your
-      // Google Drive Docs", the first two glyphs blurred out under a slot reserved for a
-      // composition that had not started.
-      //
-      // Nothing is lost by withholding it. The slot exists to keep page glyphs from being
-      // legible under preedit, and an empty field has no glyphs to hide — the placeholder
-      // is not text the user is composing over, it is the prompt telling them what to type.
-      // The first committed character puts content in the field and the slot comes back for
-      // the composition that follows it.
       if (!value) return false;
       return !value.slice(start).trim();
     }
     if (!element.isContentEditable) return false;
-    // Same reason as the empty field above. `textContent` rather than `innerText`: this runs
-    // on every caret report and `innerText` forces a layout, which is the one thing a
-    // per-keystroke path must not do.
+    // 입력할 때마다 실행되므로 레이아웃을 강제하는 innerText 호출을 피한다.
     if (!element.textContent?.trim()) return false;
     const selection = getSelection();
     if (!selection?.rangeCount) return true;
@@ -3440,7 +3321,7 @@ installPrintShim();
       after.setEndAfter(element);
       return !after.toString().trim();
     } catch (_) {
-      // A range that cannot be built says nothing about the text, so keep the surface.
+      // Range를 만들 수 없는 편집기의 기존 조합 위치를 유지한다.
       return true;
     }
   }
@@ -3448,25 +3329,15 @@ installPrintShim();
   function reportCaret() {
     if (!topFrame && !document.hasFocus()) return;
     const caret = caretPoint();
-    let point = caret ? topViewportPoint(caret) : null;
-    let height = caret?.height;
-    // A subframe cannot draw the surface in the top document, so it reports the raw
-    // caret and the top frame's own report wins as soon as focus moves there.
-    const slot = point && caretAtContentEnd() ? imeSlotRect({ ...point, height }) : null;
-    if (slot) {
-      point = { x: slot.left, y: slot.top };
-      height = slot.height;
-      updateImeSlot(slot);
-    } else {
-      updateImeSlot(null);
-    }
+    let point = caret ? { ...topViewportPoint(caret), height: caret.height } : null;
+    if (point && caretAtContentEnd()) point = imeSlotPosition(point) ?? point;
     // The page keeps its own caret. The terminal cursor parked here is hidden
     // (terminal-caret.cjs), so there is one caret — the field's, at the exact pixel and in its
     // own colour — and the terminal draws only a composition in progress.
-    const report = point ? `${Math.round(point.x)},${Math.round(point.y)},${Math.round(height)}` : "";
+    const report = point ? `${Math.round(point.x)},${Math.round(point.y)},${Math.round(point.height)}` : "";
     if (report === lastCaretReport) return;
     lastCaretReport = report;
-    send("caret", point ? { ...point, height } : null);
+    send("caret", point);
   }
 
   // Suggestion panels and popovers close on Escape, but in shortcuts mode every
@@ -7565,7 +7436,7 @@ installPrintShim();
       && next.height === cellMetrics.height && next.columns === cellMetrics.columns));
     cellMetrics = next;
     if (same) return;
-    // The surface moved even though the caret did not, so the deduped report has to go.
+    // 웹 커서가 제자리에 있어도 터미널 셀 위치는 달라질 수 있다.
     lastCaretReport = "";
     reportCaret();
   });
@@ -7955,7 +7826,7 @@ installPrintShim();
   }
   // BrowserWindow stays hidden for offscreen painting. Once its focused input
   // blurs, Chromium may stop servicing requestAnimationFrame altogether, which
-  // used to leave both the IME surface and terminal cursor behind indefinitely.
+  // used to leave the terminal cursor behind indefinitely.
   // A microtask still runs after the complete focus transition (including the
   // matching focusin), without depending on a visible frame clock.
   function handleFocusOut() {
