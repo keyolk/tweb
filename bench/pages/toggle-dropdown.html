@@ -1,0 +1,61 @@
+<!doctype html><meta charset=utf-8><title>toggle-dropdown</title>
+<!-- bench/parity.py: a dropdown that opens on mousedown, the shape of the `react-dropdown` npm widget
+     (1.11.0) that a card payment page used for its expiry month. Its control toggles on EVERY
+     primary mousedown (and on touchend), returns early when `button !== 0`, closes on a document
+     click outside it, and an option is chosen on its own mousedown. So one extra press closes the
+     menu it just opened, and a press with the wrong button opens nothing: the two ways a pane's
+     mouse could lose this widget while an ordinary click handler still works. Hand-written rather
+     than the real package so the fixture needs no network. -->
+<style>
+  body{margin:0;font:16px system-ui}header{height:50px;background:#eee}
+  .root{position:relative;width:120px;margin:30px 40px}
+  .control{border:1px solid #888;padding:8px 10px;cursor:default;background:#fff}
+  .menu{position:absolute;top:100%;left:0;right:0;max-height:200px;overflow-y:auto;border:1px solid #888;background:#fff;z-index:1000}
+  .option{padding:6px 10px}.option:hover{background:#eef}
+</style>
+<header></header>
+<div class=root id=root><div class=control id=control aria-haspopup=listbox><span id=value>MM</span></div></div>
+<script>
+window.__log = [];
+const months = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12"];
+let menu = null;
+function setOpen(open) {
+  if (open === Boolean(menu)) return;
+  if (open) {
+    menu = document.createElement("div");
+    menu.className = "menu";
+    menu.id = "menu";
+    for (const month of months) {
+      const option = document.createElement("div");
+      option.className = "option";
+      option.dataset.value = month;
+      option.textContent = month;
+      option.addEventListener("mousedown", (event) => {
+        if (event.button !== 0) return;
+        value.textContent = month;
+        __log.push(`select ${month}`);
+        setOpen(false);
+      });
+      menu.append(option);
+    }
+    root.append(menu);
+  } else {
+    menu.remove();
+    menu = null;
+  }
+  __log.push(open ? "open" : "close");
+}
+function toggle(event) {
+  if (event.type === "mousedown" && event.button !== 0) return;
+  event.stopPropagation();
+  event.preventDefault();
+  setOpen(!menu);
+}
+control.addEventListener("mousedown", toggle);
+control.addEventListener("touchend", toggle);
+document.addEventListener("click", (event) => { if (!root.contains(event.target)) setOpen(false); });
+for (const type of ["pointerdown", "mousedown", "mouseup", "click", "touchend"]) {
+  addEventListener(type, (e) => __log.push(`${type} button=${e.button} buttons=${e.buttons} trusted=${e.isTrusted}`
+    + ` on=${e.target.id || e.target.className || e.target.nodeName} ${Math.round(e.clientX)},${Math.round(e.clientY)}`), true);
+}
+</script>
