@@ -70,8 +70,7 @@ test("an asked-for region is captured at the tab's scale; device emulation keeps
   assert.deepStrictEqual(await created.captureClip(rect), { clip: { ...rect, scale: 1 } });
 });
 
-// The screencast of a zoomed tab is the viewport at the emulated scale: the capture's picture
-// before its clip scale. It is scaled to the pane rather than left to a capture per scroll step.
+// The screencast of a zoomed tab is the viewport at the emulated scale, not the pane's size.
 function zoomedContents() {
   const size = { width: 1844, height: 1152 };
   const pixels = (n) => { const b = Buffer.alloc(1280 * 800 * 4); b.writeUInt32LE(0xffffffff, n * 4); return b; };
@@ -108,12 +107,17 @@ function zoomedContents() {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
-test("a zoomed tab's screencast frame is scaled to the pane and drawn", async () => {
+// Seen at zoom 0.6 (captureScale 0.75): the frame used to be resized to the pane and drawn on every
+// `j`/`k`, and the settle capture (Chrome re-rendering at `clip.scale`) replaced it 150ms later. The
+// two put text on different pixels, so the pane looked like it changed resolution on every step.
+test("a zoomed tab's screencast frame is never drawn; it asks for a capture", async () => {
   const { created, paints, captures } = zoomedContents();
   created.onScreencastFrame({ sessionId: 1, data: "QQ==" });
   await settle();
-  assert.strictEqual(paints.length, 1);
-  assert.strictEqual(captures.length, 0);
+  created.onScreencastFrame({ sessionId: 2, data: "Qg==" });
+  await settle();
+  assert.deepStrictEqual(paints, []);
+  assert.strictEqual(captures.length, 2);
 });
 
 test("a zoomed tab's screencast frame sent while a capture ran only asks for a capture", async () => {

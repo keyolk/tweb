@@ -1416,12 +1416,17 @@ class CdpWebContents extends EventEmitter {
       let image = decoded;
       let bitmap = null;
       // Away from the default zoom the device picture is the viewport at the browser's scale, not
-      // the pane's size (see `zoomLayout` in engine.cjs): the same picture a capture takes, before
-      // its `clip.scale`. Scaled here the same way, so a scroll at that zoom is still drawn from
-      // the screencast rather than waiting a capture per step.
+      // the pane's size (see `zoomLayout` in engine.cjs). It used to be resized to the pane and
+      // drawn, so a scroll did not wait a capture per step. It is not the picture the settle
+      // capture draws, though: that one is Chrome re-rendering at `clip.scale`, this one is a
+      // q70 JPEG rendered at the browser's scale and resampled. Text lands on different pixels
+      // in the two, so every `j`/`k` drew the page soft and shifted and the settle 150ms later
+      // snapped it back — the pane looked like it changed resolution on every scroll step (seen
+      // at zoom 0.6, captureScale 0.75). Like a CSS frame, it is a change signal only.
       if (this.isUnscaledDeviceFrame(got)) {
-        image = decoded.resize({ width: want.width, height: want.height, quality: "good" });
-        countCast(this, "rescaled");
+        countCast(this, "zoomed");
+        this.requestCapture();
+        return;
       }
       if (image.getSize().width !== want.width || image.getSize().height !== want.height) {
         const filled = fitNearFrame(decoded.toBitmap(), got, capture.lastCast, want);
@@ -1493,8 +1498,8 @@ class CdpWebContents extends EventEmitter {
   }
 
   // A screencast frame holding the whole viewport at the emulated scale, while captures are scaled
-  // to the pane by `captureScale` (a tab away from the default zoom). Two pixels either way are the
-  // viewport's rounding.
+  // to the pane by `captureScale` (a tab away from the default zoom). Never drawn; see
+  // `presentScreencastFrame`. Two pixels either way are the viewport's rounding.
   isUnscaledDeviceFrame(got) {
     if (this.deviceEmulation || Math.abs((this.captureScale || 1) - 1) < 0.001) return false;
     const dsf = this.deviceScaleFactor || 1;
