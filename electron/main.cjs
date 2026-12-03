@@ -83,6 +83,10 @@ const {
 } = require("./placeholder-cells.cjs");
 const { createPatchBudget } = require("./patch-budget.cjs");
 const { passthroughRuns } = require("./tmux-passthrough.cjs");
+const {
+  terminalSequence, screenOrigin, outerTmuxPath, createOuterTmuxSource,
+  describeOuterTmux, outerTmuxShows, outerTmuxTransition, POLL_MS: OUTER_TMUX_POLL_MS,
+} = require("./outer-tmux.cjs");
 const { parkSequence, unparkSequence } = require("./terminal-caret.cjs");
 const { markdownLink, clipboardUrl } = require("./copy-format.cjs");
 const {
@@ -1142,18 +1146,42 @@ function getTmuxPaneOrigin() {
   } catch (e) {}
 }
 
-// cliweb wrapTmuxPassthrough: escape each ESC by doubling it.
-function wrapTmuxPassthrough(sequence) {
-  const escaped = sequence.split(ESC).join(ESC + ESC);
-  return `${ESC}Ptmux;${escaped}${ESC}\\`;
+// A laptop tmux between this engine's tmux and the terminal, as `warren ssh` describes it in
+// `~/.warren/outer-tmux` (outer-tmux.cjs). The frontend hands the path over (it is the process that
+// can read the pane's own environment); unset, there is no file to watch and nothing below changes.
+const outerTmux = createOuterTmuxSource({ path: outerTmuxPath() });
+
+// The laptop tmux pane, or null when there is none (no file, a stale one, or nesting off).
+function outerTmuxState() {
+  return outerTmux.current();
 }
 
-// cliweb anchorTmuxGraphics: move the cursor to the pane origin, emit the graphics, restore it.
-function anchorTmuxGraphics(sequence) {
-  if (!currentFrames().origin) return wrapTmuxPassthrough(sequence);
-  const row = currentFrames().origin.top + 1;
-  const col = currentFrames().origin.left + 1;
-  return wrapTmuxPassthrough(`${ESC}7${ESC}[${row};${col}H${sequence}${ESC}8`);
+// cliweb wrapTmuxPassthrough (outer-tmux.cjs) escapes each ESC by doubling it.
+//
+// cliweb anchorTmuxGraphics: move the cursor to the pane origin, emit the graphics, restore it —
+// wrapped once for every tmux between here and the terminal, and anchored on the terminal's screen
+// rather than the pane's tmux client when a laptop tmux holds that client. `terminalSequence` is
+// the one place that rule lives.
+function anchorTmuxGraphics(sequence, record = currentPane()) {
+  return terminalSequence(sequence, {
+    innerTmux: paneIsInTmux(record),
+    origin: currentFrames().origin,
+    outer: outerTmuxState(),
+  });
+}
+
+// A sequence that positions nothing (a delete, an OSC), for the path to the terminal: wrapped as
+// many times as there are tmuxes in the way, never anchored.
+function unanchoredPassthrough(sequence, innerTmux) {
+  return terminalSequence(sequence, { innerTmux, outer: outerTmuxState(), anchor: false });
+}
+
+// Where the pane's top-left cell is on the terminal's screen. Only differs from `frames.origin`
+// under a laptop tmux; without one it IS `frames.origin`, so an absolute patch walk is unchanged.
+function terminalOrigin(frames = currentFrames()) {
+  const outer = outerTmuxState();
+  if (!outer) return frames.origin;
+  return screenOrigin({ innerTmux: paneIsInTmux(frames.record), origin: frames.origin, outer });
 }
 
 // Whether a pane's bytes have to travel through tmux's passthrough wrapper.
@@ -1169,8 +1197,8 @@ function paneIsInTmux(record = currentPane()) {
 }
 
 function graphicsPassthrough(sequence, record = currentPane()) {
-  if (!paneIsInTmux(record)) return sequence;
-  return anchorTmuxGraphics(sequence);
+  if (!paneIsInTmux(record) && !outerTmuxState()) return sequence;
+  return anchorTmuxGraphics(sequence, record);
 }
 
 /// The bytes for a run of complete graphics commands, in as many passthroughs as tmux needs.
@@ -1178,8 +1206,8 @@ function graphicsPassthrough(sequence, record = currentPane()) {
 /// One passthrough per run (see tmux-passthrough.cjs for why there can be several), each anchored
 /// at the pane origin the way the single run used to be.
 function graphicsPassthroughRuns(commands, record = currentPane()) {
-  if (!paneIsInTmux(record)) return commands.join("");
-  return passthroughRuns(commands).map(anchorTmuxGraphics).join("");
+  if (!paneIsInTmux(record) && !outerTmuxState()) return commands.join("");
+  return passthroughRuns(commands).map((run) => anchorTmuxGraphics(run, record)).join("");
 }
 
 function rawKittyDelete(record = currentPane()) {
@@ -1192,7 +1220,9 @@ function deleteImageFromClientTty(tty) {
   let fd;
   try {
     fd = openSync(tty, "w");
-    writeSync(fd, rawKittyDelete());
+    // Straight to a client of this engine's tmux, so past it — but not past a laptop tmux that
+    // client may be running in, which drops a raw APC. One wrap for that one, none otherwise.
+    writeSync(fd, unanchoredPassthrough(rawKittyDelete(), false));
   } catch (error) {
     if (debugLogging) console.error(`tweb: client tty delete failed ${tty}: ${error.message}`);
   } finally {
@@ -1604,7 +1634,8 @@ function initializeTmuxVisibility() {
         { encoding: "utf8", timeout: 1000 }
       );
       vis().clientTtys = visibleTmuxClientTtys(clients, vis().placement);
-      recordVisibility(currentPane(), vis().clientTtys.size > 0);
+      currentPane().tmuxShown = vis().clientTtys.size > 0;
+      recordVisibility(currentPane(), paneShown(currentPane()));
     }
   } catch (error) {
     if (debugLogging) console.error(`tweb: visibility init failed: ${error.message}`);
@@ -1691,7 +1722,8 @@ function applyClientListing(clients, placement) {
   if (transition.deleteInBand && !usesPlaceholders()) deleteImageInBand();
   const becameVisible = [...next].some((tty) => !vis().clientTtys.has(tty));
   vis().clientTtys = next;
-  const changed = recordVisibility(currentPane(), next.size > 0);
+  currentPane().tmuxShown = next.size > 0;
+  const changed = recordVisibility(currentPane(), paneShown(currentPane()));
   if (changed) {
     updatePaintingState();
     // Logged unconditionally, not behind `debugLogging`. A pane that goes hidden and does
@@ -1731,6 +1763,47 @@ function applyVisibilityPush(hex) {
   }
   applyClientListing(push.clients, push.placement);
   reconcileTmuxPassthrough(push.states);
+}
+
+// Whether anyone can see this pane: a client of its own tmux shows it (`tmuxShown`, unset until
+// tmux has answered, which counts as shown — the record's own default), and no laptop tmux has it
+// on a window that is not on screen (`outerTmuxShows` says why that one matters).
+function paneShown(record = currentPane()) {
+  return record.tmuxShown !== false && outerTmuxShows(outerTmuxState());
+}
+
+// The laptop tmux pane moved, appeared, went away, or was hidden or shown. What that asks for is
+// decided in `outerTmuxTransition`; the delete goes in band, behind any frame still on its way, so
+// the next frame is a whole one placed afresh.
+function applyOuterTmuxChange(previous, next) {
+  forEachPane((record) => {
+    const { moved, deleteImage } = outerTmuxTransition(previous, next, {
+      visible: record.visible, placeholders: usesPlaceholders(record),
+    });
+    if (deleteImage) deleteImageInBand(record, currentFrames());
+    const changed = recordVisibility(record, paneShown(record));
+    if (changed) {
+      updatePaintingState();
+      console.error(`tweb: visibility ${changed.visible ? "visible" : "hidden"} source=outer-tmux`);
+    }
+    if (record.visible && (moved || changed)) repaintActiveTab();
+  });
+}
+
+if (outerTmux.path) {
+  console.error(`tweb: outer tmux ${describeOuterTmux(outerTmuxState(), outerTmux.path)}`);
+  // The first tick applies the state found at startup even though it did not change: a pane
+  // outside a local tmux has no tmux push to fold a hidden laptop pane into its visibility.
+  let applied = false;
+  const timer = setInterval(() => {
+    const previous = outerTmuxState();
+    const changed = outerTmux.refresh();
+    if (!changed && applied) return;
+    applied = true;
+    if (changed) console.error(`tweb: outer tmux ${describeOuterTmux(outerTmuxState(), outerTmux.path)}`);
+    applyOuterTmuxChange(previous, outerTmuxState());
+  }, OUTER_TMUX_POLL_MS);
+  timer.unref();
 }
 
 function syncTmuxVisibility() {
@@ -2513,7 +2586,7 @@ function patchPlacementSequence(id, place, frames = currentFrames(), format = "f
     return { header, prefix: "", suffix: "" };
   }
   const header = `a=T,${format},i=${id},p=${PLACEMENT_ID},C=1,c=${place.cols},r=${place.rows}${z},q=2`;
-  return { header, ...patchCursorMove(place, frames.origin, frames.cells, ESC) };
+  return { header, ...patchCursorMove(place, terminalOrigin(frames), frames.cells, ESC) };
 }
 
 // The placements that put the surviving patches back over the base now on screen. Only relative
@@ -6257,6 +6330,11 @@ function agentDiagnostics() {
       transport: frameTransport,
       transportReason: frameTransportReason,
       transportFromDaemonEnv: hostedRuntime,
+      // A laptop tmux between the pane's tmux and the terminal (outer-tmux.cjs): the file watched,
+      // and where it says the laptop pane is. Null when nothing is watched.
+      outerTmux: outerTmux.path
+        ? { path: outerTmux.path, state: outerTmuxState(), summary: describeOuterTmux(outerTmuxState(), outerTmux.path) }
+        : null,
       // Whether the terminal is on another machine, and what this pane's graphics have cost on
       // the wire. Remotely, `wire.perWhole` against `remoteBudget` is what sets `tiers.max`.
       remoteTerminal,
@@ -7809,7 +7887,7 @@ function writePointerShape(type) {
   input.pointerShape = name;
   const osc = `${ESC}]22;${name}${ESC}\\`;
   try {
-    paneWrite(paneIsInTmux() ? wrapTmuxPassthrough(osc) : osc);
+    paneWrite(unanchoredPassthrough(osc, paneIsInTmux()));
   } catch (error) {
     void error;
   }

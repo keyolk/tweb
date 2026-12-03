@@ -64,6 +64,7 @@ electron-check: electron-test ## Check the Electron JavaScript syntax
 	node --check electron/gfx-worker.cjs
 	node --check electron/deflate-policy.cjs
 	node --check electron/tmux-passthrough.cjs
+	node --check electron/outer-tmux.cjs
 	node --check electron/search-engines.cjs
 	node --check electron/site-permissions.cjs
 	node --check electron/start-page.cjs

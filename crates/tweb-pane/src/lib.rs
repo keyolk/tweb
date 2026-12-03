@@ -20,6 +20,7 @@ pub mod image_id;
 pub mod image_sweep;
 pub mod input;
 pub mod launch_timeline;
+pub mod outer_tmux;
 pub mod pane_writer;
 pub mod remote_terminal;
 pub mod resize;
@@ -331,11 +332,6 @@ fn wake_signal() -> tokio::signal::unix::Signal {
         .expect("SIGUSR2")
 }
 
-fn tmux_passthrough(sequence: &str) -> String {
-    let escaped = sequence.replace('\x1b', "\x1b\x1b");
-    format!("\x1bPtmux;{escaped}\x1b\\")
-}
-
 /// The client TTYs that are actually showing this pane.
 ///
 /// A delete written to a client TTY bypasses tmux, so the set has to be the panes a client
@@ -414,22 +410,24 @@ fn visible_client_ttys(pane: &str) -> Vec<String> {
 /// Removes the image both from the pane PTY and from every terminal client watching
 /// this tmux window. PTY output can be lost while the pane is shutting down, so the
 /// raw command also goes to the client TTYs.
+///
+/// Under a laptop tmux (`outer_tmux`) the pane's copy is wrapped once more, and a client TTY's —
+/// written past this tmux but not past the laptop's, which drops a raw APC — is wrapped once.
 fn write_kitty_delete(image_id: u32, pane: &str) {
     let delete = raw_kitty_delete(image_id);
-    let sequence = if std::env::var_os("TMUX").is_some() {
-        tmux_passthrough(&delete)
-    } else {
-        delete.clone()
-    };
+    let in_tmux = std::env::var_os("TMUX").is_some();
+    let outer = outer_tmux::current();
+    let sequence = outer_tmux::passthrough(&delete, in_tmux, outer.as_ref());
     let _ = std::io::stdout().write_all(sequence.as_bytes());
     let _ = std::io::stdout().flush();
 
-    if std::env::var_os("TMUX").is_none() {
+    if !in_tmux {
         return;
     }
+    let client_delete = outer_tmux::passthrough(&delete, false, outer.as_ref());
     for tty in visible_client_ttys(pane) {
         if let Ok(mut client) = std::fs::OpenOptions::new().write(true).open(tty) {
-            let _ = client.write_all(delete.as_bytes());
+            let _ = client.write_all(client_delete.as_bytes());
             let _ = client.flush();
         }
     }
@@ -702,6 +700,12 @@ pub async fn run_with_options(url: &str, options: PaneOptions) -> Result<()> {
             remote_terminal::REMOTE_VARIABLE,
             if medium.remote { "1" } else { "0" },
         );
+    // The engine watches the laptop tmux file itself (electron/outer-tmux.cjs): the laptop pane
+    // moves, hides and comes back while the page runs, and a hidden one must get no frames. The
+    // path is resolved here, from the pane's environment, and not set at all when nesting is off.
+    if let Some(path) = outer_tmux::path() {
+        command.env(outer_tmux::FILE_VARIABLE, path);
+    }
     // A headless engine has no display to read its scale from, and would render a Retina pane at
     // 1x — every page at half size. The cell height stands in; an explicit setting still wins.
     if twebd::chromium_platform::is_headless(
@@ -1710,8 +1714,8 @@ pub fn find_electron() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
 mod tests {
     use super::{
         changed_geometry_message, host_geometry, matching_client_ttys, raw_kitty_delete,
-        resolve_electron_paths, restores_after, tmux_passthrough, workspace_electron_dir_for,
-        PasteTracker, PATCH_ID_COUNT,
+        resolve_electron_paths, restores_after, workspace_electron_dir_for, PasteTracker,
+        PATCH_ID_COUNT,
     };
 
     // A daemon restart ends hosting; the pane's own engine then restores the tabs the hosted one
@@ -2054,7 +2058,7 @@ mod tests {
     #[test]
     fn tmux_passthrough_escapes_inner_sequences() {
         assert_eq!(
-            tmux_passthrough("\x1b_Ga=d,d=I,i=7,q=2\x1b\\"),
+            crate::outer_tmux::wrap("\x1b_Ga=d,d=I,i=7,q=2\x1b\\"),
             "\x1bPtmux;\x1b\x1b_Ga=d,d=I,i=7,q=2\x1b\x1b\\\x1b\\"
         );
     }

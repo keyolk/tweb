@@ -36,6 +36,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../../electron/tmux-passthrough.cjs"),
     ),
     (
+        "outer-tmux.cjs",
+        include_str!("../../../electron/outer-tmux.cjs"),
+    ),
+    (
         "shm-frames.cjs",
         include_str!("../../../electron/shm-frames.cjs"),
     ),

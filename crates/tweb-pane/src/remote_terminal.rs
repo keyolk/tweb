@@ -16,6 +16,8 @@
 //! the one standing in the pane: it has the pane's own environment, and the engine may be a daemon
 //! started from some other pane, whose environment says nothing about this one.
 
+use crate::outer_tmux::{self, OuterTmux};
+
 /// Overrides the medium: `file` or `direct`. Also how the decision reaches the engine.
 pub const TRANSPORT_VARIABLE: &str = "TWEB_FRAME_TRANSPORT";
 /// Why the medium is what it is, for `tweb diag`. Set by the frontend, never by a user.
@@ -62,6 +64,9 @@ pub struct Observed {
     /// Inside tmux: whether the session's environment has `SSH_CONNECTION`, which tmux refreshes
     /// from each client that attaches (`update-environment`). `None` when it could not be read.
     pub session_ssh: Option<bool>,
+    /// A laptop tmux between this pane and the terminal, and the file that said so (as a person
+    /// would write it). See `outer_tmux`.
+    pub outer_tmux: Option<(OuterTmux, String)>,
 }
 
 /// Where the terminal is and which medium follows.
@@ -79,7 +84,20 @@ pub struct Choice {
 /// tmux SERVER inherited when it started, which can be a session from days ago on a different
 /// machine. So the client that is attached right now is asked first, then the session's
 /// environment tmux refreshes on every attach, and only then the process's own.
+///
+/// A laptop tmux outranks all of it. The laptop's `warren ssh` writes that file, so the terminal is
+/// on the laptop by construction — and the workspace tmux client it attaches carries no SSH
+/// variable, so every other check here would call it local.
 fn remote_evidence(observed: &Observed) -> (bool, String) {
+    if let Some((outer, path)) = &observed.outer_tmux {
+        return (
+            true,
+            format!(
+                "the laptop tmux pane is at {},{} ({path})",
+                outer.left, outer.top
+            ),
+        );
+    }
     if observed.in_tmux {
         if let Some((pid, ssh)) = &observed.client_ssh {
             return match ssh {
@@ -198,6 +216,9 @@ pub fn observe() -> Observed {
         in_tmux,
         client_ssh: if in_tmux { attached_client_ssh() } else { None },
         session_ssh: if in_tmux { session_ssh() } else { None },
+        outer_tmux: outer_tmux::path().and_then(|path| {
+            outer_tmux::read(&path).map(|outer| (outer, outer_tmux::display_path(&path)))
+        }),
     }
 }
 
@@ -219,6 +240,31 @@ pub fn scale_for_cell_height(cell_height: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{decide, scale_for_cell_height, ssh_variable_in_environ, Medium, Observed};
+    use crate::outer_tmux::OuterTmux;
+
+    #[test]
+    fn a_laptop_tmux_means_a_remote_terminal_and_says_where() {
+        // The warren case: the workspace tmux client was started without SSH_*, so on its own
+        // this pane looks local.
+        let outer = OuterTmux {
+            left: 12,
+            top: 1,
+            visible: true,
+            at: 0,
+        };
+        let choice = decide(&Observed {
+            in_tmux: true,
+            client_ssh: Some((42, None)),
+            outer_tmux: Some((outer, "~/.warren/outer-tmux".into())),
+            ..Observed::default()
+        });
+        assert_eq!(choice.medium, Medium::Direct);
+        assert!(choice.remote);
+        assert_eq!(
+            choice.reason,
+            "remote terminal: the laptop tmux pane is at 12,1 (~/.warren/outer-tmux)"
+        );
+    }
 
     #[test]
     fn a_local_terminal_keeps_frame_files() {
