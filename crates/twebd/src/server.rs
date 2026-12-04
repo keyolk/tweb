@@ -123,6 +123,22 @@ impl Supervisor {
         }
     }
 
+    /// The app directory the engine runs, else the one it will run if pinned. An engine that could
+    /// not be built has no app directory; the pin, if any, is still what was asked for.
+    fn engine_app(&self) -> Option<String> {
+        let running = self
+            .engine
+            .lock()
+            .as_ref()
+            .map(|engine| engine.app_dir().to_path_buf())
+            .filter(|dir| !dir.as_os_str().is_empty());
+        running.map(|dir| dir.display().to_string()).or_else(|| {
+            self.pinned_engine
+                .as_ref()
+                .map(|(_, app_dir)| app_dir.clone())
+        })
+    }
+
     fn hosted_pane_count(&self) -> usize {
         self.engine
             .lock()
@@ -338,6 +354,7 @@ pub async fn dispatch(
                 protocol: PROTOCOL_VERSION,
                 engine: supervisor.engine_state(),
                 hosted_pane_count: supervisor.hosted_pane_count(),
+                engine_app: supervisor.engine_app(),
             },
             stop: false,
         },
@@ -1250,6 +1267,26 @@ mod tests {
             crate::engine_host::EngineState::Unavailable { .. }
         ) {
             assert_eq!(engine.app_dir(), pinned.as_path());
+        }
+        let _ = std::fs::remove_dir_all(&pinned);
+    }
+
+    #[test]
+    fn status_names_the_engine_app_once_one_is_chosen() {
+        // `tweb daemon status` compares this with the installed build's app; `make install` does not
+        // restart the daemon, so this is the only place an engine on an older app shows.
+        assert_eq!(supervisor().engine_app(), None);
+        let pinned = engine_app("status");
+        let executable = std::env::current_exe().unwrap().display().to_string();
+        let supervisor = supervisor()
+            .with_pinned_engine(Some(executable.clone()), Some(pinned.display().to_string()));
+        assert_eq!(supervisor.engine_app(), Some(pinned.display().to_string()));
+        let engine = supervisor.engine_for(&executable, "/nonexistent/old-app");
+        if !matches!(
+            engine.state(),
+            crate::engine_host::EngineState::Unavailable { .. }
+        ) {
+            assert_eq!(supervisor.engine_app(), Some(pinned.display().to_string()));
         }
         let _ = std::fs::remove_dir_all(&pinned);
     }

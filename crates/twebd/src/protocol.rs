@@ -336,6 +336,12 @@ pub enum Response {
         /// operator whether a pane fell back because of the flag or because of the engine.
         engine: String,
         hosted_pane_count: usize,
+        /// The engine app directory the hosted engine runs, or will run when `tweb daemon restart`
+        /// pinned one and no pane has asked yet. `make install` does not restart a running daemon,
+        /// so this is how `tweb daemon status` tells an engine still running an older install's app.
+        /// Absent from a daemon older than this field, and while nothing has named an engine.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine_app: Option<String>,
     },
     Error {
         message: String,
@@ -606,6 +612,7 @@ mod tests {
                 protocol: PROTOCOL_VERSION,
                 engine: "idle".into(),
                 hosted_pane_count: 0,
+                engine_app: Some("/cache/tweb/app-0123".into()),
             },
             Response::Error {
                 message: "no".into(),

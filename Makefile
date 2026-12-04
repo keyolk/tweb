@@ -169,6 +169,10 @@ install: release ## Install tweb into PREFIX (default ~/.local)
 	@test "$$(uname)" != Darwin || test ! -f "$(DESTDIR)$(PREFIX)/bin/tweb-native-input" \
 		|| codesign -f -s - "$(DESTDIR)$(PREFIX)/bin/tweb-native-input"
 	@echo "installed $(DESTDIR)$(PREFIX)/bin/tweb"
+	@# A running daemon keeps the engine app its first pane named, so this install is not loaded
+	@# until it restarts. Says so only when that is the case; silent with no daemon. Skipped for a
+	@# staged install (DESTDIR), whose binaries are not the ones a daemon here would run.
+	@test -n "$(DESTDIR)" || "$(PREFIX)/bin/tweb" daemon status --stale-only || true
 
 uninstall: ## Remove what install placed (the cache is left alone)
 	rm -f "$(DESTDIR)$(PREFIX)/bin/tweb" "$(DESTDIR)$(PREFIX)/bin/tweb-webkit" \
