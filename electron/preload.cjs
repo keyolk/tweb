@@ -1983,7 +1983,7 @@ installPrintShim();
   //      carrying `data-tweb-targets`, at the start of a hint round.
   //   2. The page answers, inside its handler (dispatch is synchronous), by writing
   //      `data-tweb-targets` on that element: a JSON array of
-  //      `{ "x", "y", "w", "h", "label"?, "action"?: "dblclick" }`, the box of each target in CSS
+  //      `{ "x", "y", "w", "h", "label"?, "text"?, "action"?: "dblclick" }`, the box of each target in CSS
   //      pixels relative to the element's own box. A page whose targets never move may write the
   //      attribute once and not listen at all.
   //   3. Each box that is on screen becomes a hint, picked by a real click at its centre, so the
@@ -1993,6 +1993,7 @@ installPrintShim();
   // An element that never answers keeps its one hint, as before this existed. Read in full every
   // round: the boxes move with the page (a force layout, a pan), and the page is asked again.
   const DECLARED_TARGETS_MAX = 300;
+  const DECLARED_TEXT_MAX = 4000;
   const DECLARED_TARGETS_SELECTOR = "canvas,[data-tweb-targets]";
 
   function declaredTargets(element) {
@@ -2022,6 +2023,9 @@ installPrintShim();
         nativePoint: point,
         declared: true,
         label: typeof entry.label === "string" ? entry.label.slice(0, 200) : "",
+        // What the target says, for `v` then `y`/`Y`: a canvas's text is pixels, so the page has
+        // to hand it over. Longer than a label, which is a name.
+        text: typeof entry.text === "string" ? entry.text.slice(0, DECLARED_TEXT_MAX) : "",
         doubleClick: entry.action === "dblclick",
       });
     }
@@ -2040,6 +2044,204 @@ installPrintShim();
       }
     }
     return byElement;
+  }
+
+  // A canvas app that never answered `tweb:targets` (Excalidraw, a map, a brief's architecture
+  // atlas before it learned the contract) still has places to click; tweb just cannot know where.
+  // Reported on a brief: the whole atlas was one 1086x549 canvas, `f` drew no badge on it at all
+  // (its cursor is `grab`, which no hint rule reads as clickable) and the eight badges it did draw
+  // were the toolbar's. So such a canvas is offered as a grid instead: its cells join the `f`
+  // round, and picking one narrows to that cell (`startGridRefine`) until the cell is small enough
+  // that its centre is a deliberate click.
+  //
+  // Only a canvas that looks like an app: big enough to hold several things, and either styled
+  // for the pointer (a cursor other than the default) or taking touches itself (`touch-action:
+  // none`, which a canvas that pans and pinches has to set). A decorative background canvas sets
+  // neither, so it does not cover the page in labels. One that declared — even an empty list —
+  // said where its targets are, and gets none. Top frame only: the refine keys go to the focused
+  // frame, and a canvas in a subframe would wait for keys the top frame takes.
+  const GRID_CANVAS_MIN = { width: 240, height: 160 };
+  const GRID_CELL_TARGET = 160;
+  const GRID_MAX_COLS = 8;
+  const GRID_MAX_ROWS = 6;
+
+  function gridCanvasRect(element) {
+    if (!topFrame || !isTag(element, "canvas") || element.hasAttribute("data-tweb-targets")) return null;
+    const box = visibleRect(element);
+    if (!box) return null;
+    // The part of it in the viewport: a tall canvas scrolled half away is gridded where it shows.
+    const left = Math.max(0, box.left);
+    const top = Math.max(0, box.top);
+    const right = Math.min(innerWidth, box.left + box.width);
+    const bottom = Math.min(innerHeight, box.top + box.height);
+    if (right - left < GRID_CANVAS_MIN.width || bottom - top < GRID_CANVAS_MIN.height) return null;
+    let looksInteractive = false;
+    for (let node = element, depth = 0; node && depth < 3 && !looksInteractive; node = node.parentElement, depth += 1) {
+      const style = ownerView(node).getComputedStyle(node);
+      if (depth === 0 && style.cursor && !/^(auto|default)$/.test(style.cursor)) looksInteractive = true;
+      if (style.touchAction === "none") looksInteractive = true;
+    }
+    if (!looksInteractive) return null;
+    return { left, top, right, bottom, width: right - left, height: bottom - top, x: left, y: top };
+  }
+
+  // `cols` x `rows` cells over `rect`, as targets of `element`.
+  function gridCells(element, rect, cols, rows) {
+    const cells = [];
+    const width = rect.width / cols;
+    const height = rect.height / rows;
+    for (let row = 0; row < rows; row += 1) {
+      for (let col = 0; col < cols; col += 1) {
+        const left = rect.left + col * width;
+        const top = rect.top + row * height;
+        cells.push({
+          element,
+          rect: { left, top, right: left + width, bottom: top + height, width, height, x: left, y: top },
+          nativePoint: { x: left + width / 2, y: top + height / 2 },
+          gridCell: true,
+        });
+      }
+    }
+    return cells;
+  }
+
+  function canvasGridTargets(roots) {
+    const cells = [];
+    for (const root of roots) {
+      for (const element of root.querySelectorAll("canvas")) {
+        if (ownId(element).startsWith("__tweb_")) continue;
+        const rect = gridCanvasRect(element);
+        if (!rect) continue;
+        const cols = Math.max(2, Math.min(GRID_MAX_COLS, Math.round(rect.width / GRID_CELL_TARGET)));
+        const rows = Math.max(2, Math.min(GRID_MAX_ROWS, Math.round(rect.height / GRID_CELL_TARGET)));
+        // A cell whose centre something else covers (a toolbar over the canvas) is not offered:
+        // its click would land on the toolbar, which has badges of its own.
+        cells.push(...gridCells(element, rect, cols, rows).filter(reachableAt));
+      }
+    }
+    return cells;
+  }
+
+  // The `f` round's targets: everything `interactiveTargets` finds, and the grid of any app canvas
+  // that declared nothing. Not `snapshot`'s or `v`'s: a ref or a `v` pick of an arbitrary cell
+  // names nothing on the page. The canvas's own single badge, if it had one, gives way to the grid,
+  // since a click at the canvas's centre is one of the cells already.
+  function hintTargets() {
+    const targets = interactiveTargets();
+    const grid = canvasGridTargets(collectRoots());
+    if (!grid.length) return targets;
+    const gridded = new Set(grid.map((cell) => cell.element));
+    return [...targets.filter((item) => item.declared || !gridded.has(item.element)), ...grid]
+      .sort((left, right) => left.rect.top - right.rect.top || left.rect.left - right.rect.left);
+  }
+
+  // --- canvas grid refine ---
+  //
+  // A picked cell is split again into at most 4x4 parts, each with a one-letter label, and typing
+  // one narrows to it. A part no bigger than GRID_CLICK_SIZE in both directions is clicked at its
+  // centre instead: on the atlas, cells of 155x183 go 39x46 then 19x15, so a chip 17px tall is hit
+  // in three picks. Enter clicks the centre of the region now shown, Backspace goes back out one
+  // level, Escape gives up. The pointer moves to the region's centre at every step, so the page's
+  // own hover feedback (a tooltip, a highlight, a pointer cursor) says what a click would hit.
+  const GRID_CLICK_SIZE = 24;
+  const GRID_PART_MIN = 13;
+  let gridState = null;
+
+  function gridSplit(rect) {
+    const cols = Math.max(1, Math.min(4, Math.floor(rect.width / GRID_PART_MIN)));
+    const rows = Math.max(1, Math.min(4, Math.floor(rect.height / GRID_PART_MIN)));
+    return { cols, rows };
+  }
+
+  function gridCentre(rect) {
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  }
+
+  function drawGridRefine() {
+    const state = gridState;
+    if (!state) return;
+    const rect = state.stack[state.stack.length - 1];
+    const { cols, rows } = gridSplit(rect);
+    state.parts = gridCells(state.element, rect, cols, rows);
+    const shadow = state.shadow;
+    shadow.replaceChildren();
+    const frame = document.createElement("div");
+    frame.style.cssText = [
+      "position:fixed", `left:${rect.left}px`, `top:${rect.top}px`, `width:${rect.width}px`, `height:${rect.height}px`,
+      "outline:2px solid #fdd663", "background:#fdd66314", "box-sizing:border-box",
+    ].join(";");
+    shadow.append(frame);
+    const small = state.parts[0].rect.width < 22 || state.parts[0].rect.height < 18;
+    state.parts.forEach((part, index) => {
+      const label = hintAlphabet[index];
+      part.label = label;
+      const cell = document.createElement("div");
+      cell.style.cssText = [
+        "position:fixed", `left:${part.rect.left}px`, `top:${part.rect.top}px`,
+        `width:${part.rect.width}px`, `height:${part.rect.height}px`, "box-sizing:border-box",
+        "border:1px dashed #fdd66399", "display:flex", "align-items:center", "justify-content:center",
+      ].join(";");
+      const badge = document.createElement("span");
+      badge.textContent = label;
+      badge.style.cssText = [
+        `padding:${small ? "0 2px" : "1px 4px"}`, "border:1px solid #9b6b00", "border-radius:3px", "background:#ffd75f",
+        "color:#161616", "box-shadow:0 1px 4px #0008",
+        `font:700 ${small ? 9 : 12}px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace`,
+      ].join(";");
+      cell.append(badge);
+      shadow.append(cell);
+    });
+    send("native-hover", topViewportPoint(gridCentre(rect)));
+    paintNow();
+    setMode("hint", `grid ${Math.round(rect.width)}x${Math.round(rect.height)} · ⏎ click · ⌫ back`);
+  }
+
+  function startGridRefine(cell) {
+    cancelTransient(false);
+    const host = document.createElement("div");
+    host.id = "__tweb_grid__";
+    host.style.cssText = "position:fixed;inset:0;z-index:2147483646;pointer-events:none";
+    const shadow = host.attachShadow({ mode: "open" });
+    document.documentElement.append(host);
+    gridState = { host, shadow, element: cell.element, stack: [cell.rect], parts: [] };
+    drawGridRefine();
+  }
+
+  function cancelGrid(restoreMode = true) {
+    if (!gridState) return;
+    gridState.host.remove();
+    gridState = null;
+    if (restoreMode) normalMode();
+  }
+
+  function clickGridAt(rect) {
+    const point = topViewportPoint(gridCentre(rect));
+    cancelGrid();
+    showHintFeedback({ rect, nativePoint: gridCentre(rect) });
+    send("native-click", point);
+  }
+
+  function handleGridKey(event, key) {
+    if (!gridState) return false;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (key === "Escape") cancelGrid();
+    else if (key === "Enter") clickGridAt(gridState.stack[gridState.stack.length - 1]);
+    else if (key === "Backspace") {
+      if (gridState.stack.length > 1) {
+        gridState.stack.pop();
+        drawGridRefine();
+      } else cancelGrid();
+    } else {
+      const part = gridState.parts.find((item) => item.label === key.toLowerCase());
+      if (!part) return true;
+      if (part.rect.width <= GRID_CLICK_SIZE && part.rect.height <= GRID_CLICK_SIZE) clickGridAt(part.rect);
+      else {
+        gridState.stack.push(part.rect);
+        drawGridRefine();
+      }
+    }
+    return true;
   }
 
   function interactiveTargets() {
@@ -2860,10 +3062,21 @@ installPrintShim();
         `background:${badgeColors(target).fill}`,
         "color:#161616", "box-shadow:0 1px 4px #0008", "font:700 12px/1.25 ui-monospace,SFMono-Regular,Menlo,monospace",
       ].join(";");
+      // A grid cell's badge alone does not say how far its cell reaches; a faint edge does.
+      let edge = null;
+      if (target.gridCell) {
+        edge = document.createElement("div");
+        edge.style.cssText = [
+          "position:fixed", `left:${target.rect.left}px`, `top:${target.rect.top}px`,
+          `width:${target.rect.width}px`, `height:${target.rect.height}px`,
+          "box-sizing:border-box", "border:1px dashed #fdd66366",
+        ].join(";");
+        shadow.append(edge);
+      }
       shadow.append(badge);
       const anchor = target.element.getBoundingClientRect();
       return {
-        ...target, label: labels[index], badge,
+        ...target, label: labels[index], badge, edge,
         track: { left: anchor.left, top: anchor.top, badgeLeft, badgeTop, dx: 0, dy: 0, hidden: false },
       };
     });
@@ -2917,6 +3130,7 @@ installPrintShim();
     const matches = pickerState.items.filter((item) => item.label.startsWith(pickerState.typed));
     for (const item of pickerState.items) {
       item.badge.style.display = matches.includes(item) ? "block" : "none";
+      if (item.edge) item.edge.style.display = matches.includes(item) ? "block" : "none";
       item.badge.style.opacity = item.label === pickerState.typed ? "1" : ".9";
     }
     const exact = matches.find((item) => item.label === pickerState.typed);
@@ -3393,7 +3607,7 @@ installPrintShim();
     requestFrameOffset();
     pendingHintNewTab = newTab;
     pendingRoundKind = "hints";
-    pendingHintTargets = interactiveTargets();
+    pendingHintTargets = hintTargets();
     send("hint-round", { count: pendingHintTargets.length });
   }
 
@@ -3477,6 +3691,12 @@ installPrintShim();
     const points = mediaHoverPoints();
     const onPick = (item) => {
       const link = item.element.closest("a[href]");
+      // A grid cell is a region, not a target: the round ends here and the cell is narrowed.
+      if (item.gridCell) {
+        send("hint-done");
+        startGridRefine(item);
+        return;
+      }
       if (newTab && link?.href) send("new-tab", link.href);
       else if (performMediaControl(item)) {}
       // The element itself, not one of its buttons: hold it for the media keys, as `v` does.
@@ -3490,7 +3710,7 @@ installPrintShim();
       normalMode();
     };
     const collect = () => {
-      const targets = counted ? counted.filter((target) => target.element.isConnected) : interactiveTargets();
+      const targets = counted ? counted.filter((target) => target.element.isConnected) : hintTargets();
       startPicker(targets, "hint", onPick, space);
       // Start the loop only now: startPicker cancels transient state first, and
       // that cancellation is what stops a previously running hover loop.
@@ -3508,7 +3728,7 @@ installPrintShim();
     if (space || points.length === 0) return;
     setTimeout(() => {
       if (!pickerState || pickerState.mode !== "hint" || pickerState.typed) return;
-      if (interactiveTargets().length === pickerState.items.length) return;
+      if (hintTargets().length === pickerState.items.length) return;
       collect();
     }, 220);
   }
@@ -3699,6 +3919,9 @@ installPrintShim();
         element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
         return { scrolled: true };
       case "text":
+        // A ref to a target a canvas declared reads the text the page gave for it, not the
+        // canvas's (empty) DOM text.
+        if (item?.declared) return { text: item.text || item.label || "" };
         return { text: (element.innerText || element.textContent || "").replace(/\s+/g, " ").trim() };
       case "html":
         return { html: element.outerHTML };
@@ -5953,6 +6176,8 @@ installPrintShim();
   // (never a secret one), or an image's alt.
   function pickedText(item) {
     if (isSecretField(item.element)) return "";
+    // A target a canvas declared: its pixels hold no text, so it is the text the page gave.
+    if (item.declared) return item.text || item.label || "";
     // A caret selects nothing, so its text is the block it sits in — the same thing `v` then
     // `y` has always copied.
     const selectedText = item.selectionMade ? visualSelection()?.toString() || "" : "";
@@ -7070,6 +7295,7 @@ installPrintShim();
   function cancelTransient(restoreMode = true) {
     cancelCopyMenu(false);
     cancelPicker(false);
+    cancelGrid(false);
     cancelCommandPalette(false);
     cancelCommandLine(false);
     cancelPrompt(false);
@@ -7123,7 +7349,7 @@ installPrintShim();
   }
 
   function hasTransientMode() {
-    return Boolean(copyMenuState || pickerState || promptHost || searchState || visualState || inspectState || tabListState || historyState || bookmarksState || downloadsState || fileChooserState || helpHost || selectListState || pendingG || pendingZ || document.getElementById("__tweb_context_menu__"));
+    return Boolean(copyMenuState || pickerState || gridState || promptHost || searchState || visualState || inspectState || tabListState || historyState || bookmarksState || downloadsState || fileChooserState || helpHost || selectListState || pendingG || pendingZ || document.getElementById("__tweb_context_menu__"));
   }
 
   // Spends one allowance for this key, if the engine announced it recently.
@@ -7208,6 +7434,7 @@ installPrintShim();
 
     if (handleHelpKey(event, key)) return;
     if (handlePickerKey(event, key)) return;
+    if (handleGridKey(event, key)) return;
     if (handleCommandPaletteKey(event, key)) return;
     if (handleVisualKey(event, key)) return;
     if (handleInspectKey(event, key)) return;

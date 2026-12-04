@@ -1,0 +1,28 @@
+<!doctype html><meta charset=utf-8><title>canvas-grid</title>
+<!-- bench/parity.py: an app canvas that never answers `tweb:targets`, the shape of a brief's
+     architecture atlas — `cursor: grab`, `touch-action: none`, nodes found by its own hit test.
+     `f` has to offer it as a grid; narrowing a cell down to node b and node c clicks each. -->
+<style>body{margin:0;font:16px system-ui}header{height:50px;background:#eee}
+canvas{display:block;margin:30px 40px;width:640px;height:400px;border:1px solid #888;cursor:grab;touch-action:none}</style>
+<header></header>
+<canvas id=cv width=640 height=400></canvas>
+<script>
+window.__log = [];
+const nodes = [
+  { name: "a", x: 70, y: 60, r: 14 },
+  { name: "b", x: 333, y: 217, r: 14 },
+  { name: "c", x: 590, y: 360, r: 14 },
+];
+const ctx = cv.getContext("2d");
+for (const n of nodes) {
+  ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, 7); ctx.fillStyle = "#1971c2"; ctx.fill();
+  ctx.fillStyle = "#000"; ctx.fillText(n.name, n.x - 3, n.y - n.r - 4);
+}
+const pick = (e) => {
+  const r = cv.getBoundingClientRect();
+  const x = e.clientX - r.left, y = e.clientY - r.top;
+  return nodes.find((n) => Math.hypot(n.x - x, n.y - y) <= n.r);
+};
+cv.addEventListener("tweb:targets", () => { window.__asked = (window.__asked || 0) + 1; });
+cv.addEventListener("click", (e) => { const n = pick(e); __log.push("click:" + (n ? n.name : "none")); });
+</script>
