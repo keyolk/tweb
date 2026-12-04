@@ -518,6 +518,52 @@ the viewer 0.4-1.9s after the engine sent it, while a reader on the engine's soc
 740-880KB frame 100-120ms after the key (engine 53-71ms of it), and frames leave the relay within
 4ms.
 
+## Carrying a sign-in to a workspace pane (`tweb session carry`)
+
+`tweb session carry` copies this laptop's cookies for chosen domains into a tweb pane on a warren
+workspace. An agent there can then use a site you are signed in to here, without your password.
+The laptop pane asks you first.
+
+```sh
+tweb session carry default .airbusan.com --pane %3          # into the only tweb pane on "default"
+tweb session carry default .airbusan.com --to-pane %7        # into a chosen pane there
+tweb-laptop session carry default .airbusan.com              # an agent on the workspace asks
+```
+
+- **Only listed domains go.** The person lists them per workspace in `config.toml`. `.example.com`
+  is the domain and every subdomain; `example.com` is that host alone. `tweb config set` refuses
+  `carry.*` keys, so edit the file.
+
+  ```toml
+  [carry.workspaces.default]
+  domains = [".airbusan.com", ".samsungfire.com"]
+  ```
+
+- **Corporate sign-in never goes by default.** Google (`google.com`, `googleusercontent.com`,
+  `youtube.com`), Okta, Microsoft sign-in, `live.com` and `slack.com` are refused even when listed.
+  Use `WARREN_SHARE_TWEB` or a handoff instead. `allow_sso = [".google.com"]` lifts one entry,
+  exactly as written.
+- **You type the code.** The laptop pane shows a bar: what goes, where, and a two-letter code. Type
+  the code to allow; `Esc`, `Ctrl-C` or three wrong codes refuse. Only keys from the pane's
+  terminal answer. While the bar is up, every agent call to that pane except `status` fails with
+  "a carry is waiting for the person's answer", so an agent can neither type the code nor read it
+  with a screenshot. `tmux send-keys` still reaches the pane like your own keys; the code only
+  makes that harder.
+- **An agent's request checks that you are there.** `tweb-laptop` marks the request as remote. The
+  engine asks `~/.claude/hooks/presence.py`: `present` shows the bar for 30 seconds; `reachable`
+  shows it for 60 seconds and rings a banner that names the pane (never the code); `absent` fails
+  at once with "the person is not at the laptop".
+- **Values travel on stdin only.** The engine hands the cookies to `tweb __carry-push`, which writes
+  them to the stdin of `warren ssh <ws> -- tweb __session-import`. They are never an argument, a
+  log line or an answer; the agent gets counts. Both ends append a line without values to
+  `~/.local/state/tweb/carry.log`.
+- **Session cookies on the workspace.** The expiry is dropped, so the cookies go when the workspace
+  engine restarts. Carry again just before the work that needs them. Partitioned (CHIPS) cookies
+  are skipped and counted.
+- **Electron engine, both ends.** A Chrome or WebKit tab is refused. The workspace's tweb must have
+  this version: an older one answers that it does not know `__session-import`. A macOS engine
+  refuses to import carried cookies, since that is the laptop end.
+
 ## Local Markdown
 
 A local `.md`/`.markdown` file — a path or a `file://` URL — opens rendered as GitHub-flavoured

@@ -8080,6 +8080,9 @@ async function carryCookies(params) {
     at: Math.floor(Date.now() / 1000), side: "laptop", ws: workspace, pane: paneId, toPane,
     domains: requested, by: byAgent ? "agent-request" : "person", confirmed: false,
   };
+  // A fixed code weakens the bar to a known answer; if it ever leaks into a daily engine's
+  // environment, the record says so.
+  if (carryLib.validCode(process.env.TWEB_CARRY_TEST_CODE)) audit.testCode = true;
   try {
     if (!workspace) throw new Error("name the workspace to carry to");
     const tab = currentWindows().win;
