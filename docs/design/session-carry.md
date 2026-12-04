@@ -40,9 +40,20 @@ tweb session carry default .airbusan.com
    - `tweb-laptop`은 warren이 쓴 shim이다. broker(`~/.warren/tweb/laptop.sock`)를 거쳐 노트북 pane의 agent socket으로 요청을 보낸다.
    - 노트북 엔진은 확인 띠를 띄운다. 사람이 `y`를 누르면 1번과 같은 경로로 운반한다.
    - agent는 `{carried: 12}`만 받는다. 값은 agent에게 돌아가지 않는다.
-   - 사람이 30초 안에 답하지 않으면 거부한다. 오류 문구는 "the person did not confirm the carry"이다.
+   - 시간 안에 답하지 않으면 거부한다(아래 표: 30초 또는 60초). 오류 문구는 "the person did not confirm the carry"이다.
 
-**사람이 없으면 바로 거부한다.** agent가 요청하면 엔진은 먼저 `python3 ~/.claude/hooks/presence.py --pane %N --json`을 실행한다(harness#10). `human`이 `present`가 아니면 확인 띠를 띄우지 않는다. 바로 "the person is not at the laptop"으로 거부한다. 아무도 보지 않는 띠를 30초 동안 띄우지 않기 위해서다. handoff 큐 항목(§4.5)은 나중에 붙인다. 사람이 노트북에서 직접 실행한 carry는 이 검사를 하지 않는다.
+**사람의 상태에 따라 갈린다.** agent가 요청하면 엔진은 먼저 `python3 ~/.claude/hooks/presence.py --pane %N --json`을 실행한다(harness#10). `human` 값 세 가지를 모두 따로 다룬다(§4.2 escalation 표).
+
+| `human` | 동작 | 시간 제한 |
+|---|---|---|
+| `present` | 확인 띠를 띄운다 | 30초 |
+| `reachable` | 확인 띠를 띄우고, 그 window를 알려 주는 배너를 울린다. 배너는 `notify.py`의 `banner(title, message, pane)`를 쓴다. 배너를 누르면 `cc-focus`가 pane으로 옮겨 준다 | 60초 (window를 옮길 시간) |
+| `absent` | 띠 없이 바로 거부한다: "the person is not at the laptop" | — |
+
+- `reachable`은 사람이 노트북 앞에 있지만 tweb pane이 앞에 없다는 뜻이다. 다른 window에 있거나 pane이 분리된 tmux 세션에 있는 경우(why: "clients are attached to other tmux sessions")다. 배너가 pane의 위치를 알려 주므로 두 경우 모두 같은 규칙을 쓴다.
+- 배너는 알리기만 한다. 답은 여전히 확인 띠에서만 받는다. 그래서 "tty 키만 답이 된다"는 규칙(§2.2)이 유지된다.
+- handoff 큐 항목(§4.5)은 나중에 붙인다.
+- 사람이 노트북에서 직접 실행한 carry는 이 검사를 하지 않는다.
 
 `tweb-laptop`은 `TWEB_AGENT_REMOTE=1`을 붙인다. 지금 tweb은 이 값을 읽지 않는다. carry는 이 값이 있으면 요청한 workspace 이름을 확인 띠에 함께 보인다.
 
@@ -111,7 +122,8 @@ domains = [".airbusan.com", ".samsungfire.com"]
 | 노트북 엔진이 Chrome 엔진이다 | Chrome 엔진은 CDP `Storage.getCookies`로 같은 일을 한다. 첫 버전은 Electron 엔진만 하고 Chrome 엔진은 거부한다 |
 | 해당 도메인 쿠키가 0개 | 운반하지 않고 "no cookies for <domain> on this laptop: sign in here first"라고 답한다 |
 | 확인 거부·시간 초과 | 운반하지 않는다. 감사 기록에 `confirmed:false`를 남긴다 |
-| agent 요청인데 사람이 `present`가 아니다 | 띠 없이 바로 거부한다: "the person is not at the laptop" |
+| agent 요청인데 사람이 `reachable`이다 | 띠와 배너를 함께 띄우고 60초 기다린다 |
+| agent 요청인데 사람이 `absent`이다 | 띠 없이 바로 거부한다: "the person is not at the laptop" |
 
 ## 5. 범위 나누기
 
@@ -151,6 +163,6 @@ domains = [".airbusan.com", ".samsungfire.com"]
    - 허용 목록 밖 도메인이 거부된다.
    - 확인 거부와 시간 초과가 거부된다.
    - 띠가 떠 있는 동안 agent socket의 `press y`·`type y`가 거부되고 답이 되지 않는다.
-   - `presence.py`가 `present`가 아닌 상태에서 agent 요청이 바로 거부된다.
+   - `presence.py` 세 값을 각각 흉내 낸다(`TWEB_PRESENCE_CMD`로 바꿔 끼운다): `present`는 띠만, `reachable`은 띠와 배너와 60초, `absent`는 즉시 거부.
    - workspace 엔진을 재시작하면 쿠키가 사라진다.
 5. 실제 계정 쿠키 시험은 사용자가 japan 세션에서 고른 사이트로만 한다. Google 쿠키는 사용자가 `allow_sso`를 쓰기 전까지 쓰지 않는다.
