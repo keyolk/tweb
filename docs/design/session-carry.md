@@ -42,9 +42,20 @@ tweb session carry default .airbusan.com
    - agent는 `{carried: 12}`만 받는다. 값은 agent에게 돌아가지 않는다.
    - 사람이 30초 안에 답하지 않으면 거부한다. 오류 문구는 "the person did not confirm the carry"이다.
 
+**사람이 없으면 바로 거부한다.** agent가 요청하면 엔진은 먼저 `python3 ~/.claude/hooks/presence.py --pane %N --json`을 실행한다(harness#10). `human`이 `present`가 아니면 확인 띠를 띄우지 않는다. 바로 "the person is not at the laptop"으로 거부한다. 아무도 보지 않는 띠를 30초 동안 띄우지 않기 위해서다. handoff 큐 항목(§4.5)은 나중에 붙인다. 사람이 노트북에서 직접 실행한 carry는 이 검사를 하지 않는다.
+
 `tweb-laptop`은 `TWEB_AGENT_REMOTE=1`을 붙인다. 지금 tweb은 이 값을 읽지 않는다. carry는 이 값이 있으면 요청한 workspace 이름을 확인 띠에 함께 보인다.
 
-### 2.2 쿠키 형식
+### 2.2 확인 띠는 사람의 키만 받는다
+
+노트북 agent도 pane에 입력을 넣을 수 있다. 경로는 tweb agent socket(`press`·`type`·`act`)과 `tmux send-keys` 두 가지다.
+
+1. 띠가 떠 있는 동안 엔진은 agent socket으로 온 입력 method를 모두 거부한다. 오류 문구는 "a carry is waiting for the person's answer"이다. `tweb watch`의 lease 거부(`refusesAgentInput`)와 같은 자리에서 막는다.
+2. 띠는 pane frontend가 tty에서 읽은 키만 답으로 받는다. agent socket의 `press y`는 답이 되지 않는다.
+3. `tmux send-keys`는 tty로 들어오므로 사람의 키와 구별하지 못한다. 남는 위험으로 문서에 적는다.
+   - 줄이는 방법: 답을 `y` 한 글자가 아니라 띠에 표시한 무작위 두 글자로 받는다. agent가 `capture-pane`으로 띠를 읽으면 여전히 뚫리므로 완화일 뿐이다.
+
+### 2.3 쿠키 형식
 
 stdin 한 줄의 JSON이다. 필드는 CDP `Network.CookieParam`과 Electron `cookies.set`이 공통으로 받는 것만 쓴다: `url, name, value, domain, path, secure, httpOnly, sameSite`.
 
@@ -74,7 +85,8 @@ domains = [".airbusan.com", ".samsungfire.com"]
 
 - `.example.com`은 `example.com`과 모든 하위 도메인에 맞는다. `example.com`은 그 host에만 맞는다.
 - 목록에 없는 도메인은 거부한다. 오류에 config 경로와 키를 적는다.
-- `tweb config set`으로는 이 키를 쓰지 않는다. 사람이 파일을 직접 편집한다. harness의 보호 파일 hook에 이 파일을 넣어 agent의 편집을 막는다(harness 쪽 작업).
+- `tweb config set`은 `carry.*` 키 쓰기를 거부한다. 사람이 파일을 직접 편집한다.
+- harness#13의 `protected_file_guard.py`가 agent의 이 파일 쓰기를 막는다. 다만 실행 중에 만든 경로는 hook을 지나가므로, tweb 쪽 거부를 함께 둔다.
 
 ### 3.2 기본 거부 목록
 
@@ -99,14 +111,15 @@ domains = [".airbusan.com", ".samsungfire.com"]
 | 노트북 엔진이 Chrome 엔진이다 | Chrome 엔진은 CDP `Storage.getCookies`로 같은 일을 한다. 첫 버전은 Electron 엔진만 하고 Chrome 엔진은 거부한다 |
 | 해당 도메인 쿠키가 0개 | 운반하지 않고 "no cookies for <domain> on this laptop: sign in here first"라고 답한다 |
 | 확인 거부·시간 초과 | 운반하지 않는다. 감사 기록에 `confirmed:false`를 남긴다 |
+| agent 요청인데 사람이 `present`가 아니다 | 띠 없이 바로 거부한다: "the person is not at the laptop" |
 
 ## 5. 범위 나누기
 
 | 누가 | 무엇을 |
 |---|---|
 | tweb (이 문서) | 노트북 읽기, 확인 띠, transport, workspace tweb에 넣기, 감사 기록, 쿠키 암호화(§6) |
-| harness | 허용 목록 파일 보호 hook. `carry` 요청을 handoff 큐(§4.5)와 Presence(§4.2)에 연결(사람이 `absent`이면 확인 띠 대신 handoff 항목) |
-| platform-tools (warren) | sidecar에 넣을지 결정. 지금 설계는 금지한다. 바꾼다면 sidecar 쪽 import를 만들고, stdin 형식(§2.2)을 그대로 받으면 된다. `warren browser cookies push`는 main에 없다 |
+| harness | 허용 목록 파일 보호 hook(harness#13, 리뷰 중). Presence 판정(`presence.py`, harness#10). handoff 큐 항목(§4.5)은 나중에 |
+| platform-tools (warren) | sidecar에 넣을지 결정. 지금 설계는 금지한다. 바꾼다면 sidecar 쪽 import를 만들고, stdin 형식(§2.3)을 그대로 받으면 된다. `warren browser cookies push`는 main에 없다 |
 
 ## 6. 평문 쿠키 저장 (별도 PR)
 
@@ -123,7 +136,7 @@ domains = [".airbusan.com", ".samsungfire.com"]
 - 첫 실행 때 Keychain 접근 확인창이 뜨는지. ad-hoc 서명은 Electron 버전마다 바뀌므로 Electron을 올릴 때마다 다시 뜰 수 있다.
 - 기존 평문 행을 그대로 읽는지, 언제 암호화된 행으로 다시 쓰는지 [추정: 읽기는 되고, 다시 쓰기는 쿠키가 바뀔 때]. 다시 쓰지 않으면 한 번 옮겨 쓰는 단계가 필요하다.
 - 사용자가 Keychain 접근을 거부하면 모든 로그인이 풀리는지. 풀린다면 켜기 전에 doctor 검사와 안내를 넣는다.
-- Linux에는 keyring이 없으므로 효과가 난독화 수준이다. 그래서 workspace에는 세션 쿠키만 넣는다(§2.2).
+- Linux에는 keyring이 없으므로 효과가 난독화 수준이다. 그래서 workspace에는 세션 쿠키만 넣는다(§2.3).
 
 이 PR은 사용자의 매일 쓰는 프로필을 바꾼다. 그래서 운반 기능과 따로 낸다. 먼저 격리 프로필(`TWEB_USER_DATA_DIR`)에서 위 네 가지를 잰다.
 
@@ -137,5 +150,7 @@ domains = [".airbusan.com", ".samsungfire.com"]
    - 거부 목록 도메인이 거부된다.
    - 허용 목록 밖 도메인이 거부된다.
    - 확인 거부와 시간 초과가 거부된다.
+   - 띠가 떠 있는 동안 agent socket의 `press y`·`type y`가 거부되고 답이 되지 않는다.
+   - `presence.py`가 `present`가 아닌 상태에서 agent 요청이 바로 거부된다.
    - workspace 엔진을 재시작하면 쿠키가 사라진다.
 5. 실제 계정 쿠키 시험은 사용자가 japan 세션에서 고른 사이트로만 한다. Google 쿠키는 사용자가 `allow_sso`를 쓰기 전까지 쓰지 않는다.
