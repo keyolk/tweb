@@ -7,7 +7,7 @@
 // - alternate screen and raw mode are handled by tweb-pane (Rust)
 
 const electron = require("electron");
-const { app, clipboard, nativeImage, screen } = electron;
+const { app, clipboard, nativeImage, screen, shell } = electron;
 // `TWEB_BROWSER=chrome` puts the tabs in the user's real, managed Chrome over CDP; see
 // cdp/backend.cjs. Unset, these are Electron's own objects and nothing below changes.
 // Its diagnostics are always recorded, like every other engine line (see `debugLogging`).
@@ -63,7 +63,7 @@ const { ENGINE_LABELS, engineBadgeModel, pinLists, pinTable, routeNavigation } =
 const { engineKind } = require("./cdp/backend.cjs");
 const { PasteState, PASTE_START } = require("./paste-state.cjs");
 const { startAgentServer, runtimeDir } = require("./agent-server.cjs");
-const { buildBrowserContextMenu } = require("./context-menu.cjs");
+const { buildBrowserContextMenu, externalOpenable } = require("./context-menu.cjs");
 const { visibleTmuxClientTtys, parseVisibilityPush, hideTransition } = require("./tmux-visibility.cjs");
 const { normalizeUrl } = require("./url-normalization.cjs");
 const { waitFor } = require("./agent-wait.cjs");
@@ -5894,6 +5894,12 @@ function handleNativeShortcut(tab, action, value, sourceFrame = null) {
       if (url) openTabRouted(tab, url, true);
       break;
     }
+    case "open-external":
+      openExternalUrl(tab, typeof value === "string" ? value : "");
+      break;
+    case "open-page-external":
+      openExternalUrl(tab, contents.getURL());
+      break;
   }
 }
 
@@ -9185,6 +9191,26 @@ function sendToPrintQueue(destination, transfer) {
   });
 }
 
+// Hands a URL to the desktop's default browser: a page that needs a browser tweb is not (a
+// passkey, an extension, a video call), or one to keep after the pane closes. On a remote
+// terminal the engine runs on another machine than the viewer, so the browser it would open is
+// not the one in front of them; that is said instead of opened.
+function openExternalUrl(tab, url) {
+  const say = (text) => { if (!tab.isDestroyed()) sendToMainTabFrame(tab, "tweb-flash", text); };
+  if (!externalOpenable(url)) {
+    say("only http, https and mailto links open in the default browser");
+    return;
+  }
+  if (remoteTerminal) {
+    clipboard.writeText(url);
+    say("this browser runs on another machine — the URL is copied instead");
+    return;
+  }
+  shell.openExternal(url, { activate: true })
+    .then(() => say("opened in the default browser"))
+    .catch((error) => say(`default browser: ${error?.message || error}`));
+}
+
 function runBrowserContextMenuCommand(tab, action) {
   const state = contextMenuStateByTab.get(tab);
   contextMenuStateByTab.delete(tab);
@@ -9207,6 +9233,11 @@ function runBrowserContextMenuCommand(tab, action) {
     case "open-link-here": if (!followPin(tab, params.linkURL, "link")) void contents.loadURL(params.linkURL); break;
     case "save-link": downloadUrl(contents, params.linkURL); break;
     case "copy-link": clipboard.writeText(params.linkURL); break;
+    case "copy-link-text": clipboard.writeText(String(params.linkText || "").trim()); break;
+    case "copy-link-markdown": clipboard.writeText(markdownLink(params.linkText || params.linkURL, params.linkURL)); break;
+    case "open-link-external": openExternalUrl(tab, params.linkURL); break;
+    case "copy-page-url": clipboard.writeText(contents.getURL()); break;
+    case "open-page-external": openExternalUrl(tab, contents.getURL()); break;
     case "open-image":
     case "open-media": openTabRouted(tab, params.srcURL, true); break;
     case "save-image":
@@ -9251,6 +9282,7 @@ function showBrowserContextMenu(tab, inputParams) {
   const items = buildBrowserContextMenu(params, {
     canGoBack: contents.navigationHistory.canGoBack(),
     canGoForward: contents.navigationHistory.canGoForward(),
+    pageURL: contents.getURL(),
   });
   contextMenuStateByTab.set(tab, {
     params,

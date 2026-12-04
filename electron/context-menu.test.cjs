@@ -32,7 +32,7 @@ test("editable context exposes Chromium-style edit commands", () => {
 
   assert.deepEqual(actions(items), [
     "undo", "redo", "cut", "copy", "paste", "paste-plain", "select-all",
-    "back", "forward", "reload", "inspect",
+    "back", "forward", "reload", "copy-page-url", "inspect",
   ]);
   assert.equal(items.find((item) => item.action === "redo").enabled, false);
   assert.equal(items.find((item) => item.action === "paste-plain").enabled, true);
@@ -58,9 +58,10 @@ test("a linked image keeps link and image actions in separate groups", () => {
   }, { canGoBack: true, canGoForward: false });
 
   assert.deepEqual(actions(items), [
-    "open-link", "open-link-here", "save-link", "copy-link",
+    "open-link", "open-link-here", "open-link-external",
+    "copy-link", "copy-link-markdown", "save-link",
     "open-image", "save-image", "copy-image", "copy-image-url",
-    "back", "forward", "reload", "inspect",
+    "back", "forward", "reload", "copy-page-url", "inspect",
   ]);
   assert.equal(items.find((item) => item.action === "back").enabled, true);
   assert.equal(items.find((item) => item.action === "forward").enabled, false);
@@ -76,4 +77,29 @@ test("video context offers open, save and address copy", () => {
   assert.deepEqual(actions(items).slice(0, 3), ["open-media", "save-media", "copy-media-url"]);
   assert.match(items.find((item) => item.action === "save-media").label, /video/);
   assertCleanSeparators(items);
+});
+
+test("a link offers the default browser and its text, address and markdown to copy", () => {
+  const items = buildBrowserContextMenu({
+    linkURL: "https://example.com/a",
+    linkText: "  Example  ",
+  }, { pageURL: "https://example.com/" });
+
+  assert.deepEqual(actions(items), [
+    "open-link", "open-link-here", "open-link-external",
+    "copy-link", "copy-link-text", "copy-link-markdown", "save-link",
+    "back", "forward", "reload", "copy-page-url", "open-page-external", "inspect",
+  ]);
+  assertCleanSeparators(items);
+});
+
+test("only http, https and mailto go to the default browser", () => {
+  for (const url of ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "chrome://settings", "not a url"]) {
+    const items = buildBrowserContextMenu({ linkURL: url }, { pageURL: url });
+    assert.ok(!actions(items).includes("open-link-external"), url);
+    assert.ok(!actions(items).includes("open-page-external"), url);
+  }
+  for (const url of ["https://a.example/", "http://a.example/", "mailto:a@example.com"]) {
+    assert.ok(actions(buildBrowserContextMenu({ linkURL: url })).includes("open-link-external"), url);
+  }
 });
