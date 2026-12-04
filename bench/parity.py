@@ -37,6 +37,10 @@ is no substitute: it targets an element, so it never asks which frame is under a
   canvas-hints  `f` on canvas-targets.html, three nodes drawn on one <canvas> that answers tweb's
                 `tweb:targets` event. ok = the page was asked, a badge sits on each node, typing
                 node b's label clicks node b and node c's double-clicks node c
+  canvas-grid   `f` on canvas-grid.html, the same nodes on a canvas that declares nothing (cursor:
+                grab, touch-action: none, as a brief's atlas). ok = the canvas is offered as a grid,
+                and picking the cell under node b, then the part under it until it clicks, reaches
+                node b; the same for node c
 
 A pane runs in a private tmux server with a pixel-sized client attached (feel.py's `Pane`), so it
 is visible and its input takes the shipping path. A new scenario is a function in SCENARIOS that
@@ -292,7 +296,7 @@ def badges(page):
     """The labels of the `f` round now on screen, each with its top-left: the picker is an open shadow root."""
     return page.eval("(() => { const h = document.getElementById('__tweb_picker__');"
                      " if (!h || !h.shadowRoot) return [];"
-                     " return [...h.shadowRoot.children].map((b) => [b.textContent,"
+                     " return [...h.shadowRoot.children].filter((b) => b.textContent).map((b) => [b.textContent,"
                      " parseFloat(b.style.left), parseFloat(b.style.top)]); })()")
 
 
@@ -332,6 +336,58 @@ def canvas_hints(page):
     return detail["asked"] >= 2, detail
 
 
+def grid_parts(page):
+    """The refine overlay's parts now on screen: label and box. None while it is not up."""
+    return page.eval("(() => { const h = document.getElementById('__tweb_grid__');"
+                     " if (!h || !h.shadowRoot) return null;"
+                     " return [...h.shadowRoot.children].filter((c) => c.firstChild && c.firstChild.textContent)"
+                     ".map((c) => [c.firstChild.textContent, parseFloat(c.style.left), parseFloat(c.style.top),"
+                     " parseFloat(c.style.width), parseFloat(c.style.height)]); })()")
+
+
+def canvas_grid(page):
+    """A canvas with no declared targets is a grid, and narrowing it reaches the node under it."""
+    canvas_box = page.rect("#cv")
+    nodes = {n: (canvas_box[0] + 1 + x, canvas_box[1] + 1 + y)
+             for n, x, y in page.eval("nodes.map((n) => [n.name, n.x, n.y])")}
+    detail = {}
+    for name in ("b", "c"):
+        page.eval("(() => { __log.length = 0; return 1; })()")
+        px, py = nodes[name]
+        type_keys(page, "f")
+        deadline = time.time() + 3
+        shown = []
+        while time.time() < deadline and not shown:
+            time.sleep(0.2)
+            shown = badges(page)
+        # Every badge on this page is a grid cell, drawn at its cell's top-left: the cell holding
+        # the node is the one whose corner is nearest above and left of it.
+        above = [(label, left, top) for label, left, top in shown if left <= px and top <= py]
+        if not above:
+            type_keys(page, "\x1b")
+            detail[name] = {"badges": shown}
+            return False, detail
+        label = max(above, key=lambda b: (b[2], b[1]))[0]
+        steps = [label]
+        type_keys(page, label)
+        for _ in range(5):
+            time.sleep(0.3)
+            parts = grid_parts(page)
+            if parts is None:
+                break
+            part = next((p for p in parts if p[1] <= px < p[1] + p[3] and p[2] <= py < p[2] + p[4]), None)
+            if not part:
+                type_keys(page, "\x1b")
+                break
+            steps.append(part[0])
+            type_keys(page, part[0])
+        log = page.settle(lambda log: bool(log))
+        detail[name] = {"badges": len(shown), "steps": steps, "log": log}
+        if log != ["click:" + name]:
+            return False, detail
+    return True, detail
+
+
 def file_isolation(page):
     """A file:// page reads no other local file, as Chrome refuses it too."""
     deadline = time.time() + 8
@@ -347,11 +403,11 @@ def file_isolation(page):
 
 SCENARIOS = {"popover": popover, "frame-click": frame_click, "frame-drag": frame_drag, "page-drag": page_drag,
              "zoom-out-click": zoomed_click(2), "zoom-in-click": zoomed_click(-2), "host-zoom-click": host_zoom_click,
-             "canvas-hints": canvas_hints,
+             "canvas-hints": canvas_hints, "canvas-grid": canvas_grid,
              "file-isolation": file_isolation}
 # The fixture each scenario runs on, when not the frame overlay. A `file:` entry is opened from disk,
 # not through the fixture server: the scenario is about what a local page can read.
-FIXTURES = {"canvas-hints": "canvas-targets.html", "host-zoom-click": "zoom-frame.html",
+FIXTURES = {"canvas-hints": "canvas-targets.html", "canvas-grid": "canvas-grid.html", "host-zoom-click": "zoom-frame.html",
             "file-isolation": "file:" + str(REPO / "bench" / "pages" / "file-isolation" / "probe.html")}
 
 

@@ -1004,6 +1004,7 @@ canvas.addEventListener("tweb:targets", () => {
   canvas.setAttribute("data-tweb-targets", JSON.stringify(nodes.map((n) => ({
     x: n.x - n.r, y: n.y - n.r, w: 2 * n.r, h: 2 * n.r,
     label: n.title,          // optional: the name `tweb snapshot` reports
+    text: n.summary,         // optional: what `v` then `y`/`Y` copies and `tweb text @ref` reads
     // action: "dblclick",   // optional: picking it double-clicks
   }))));
 });
@@ -1014,6 +1015,32 @@ hit test decides what was clicked. An element that declares any box loses its ow
 that never answers keeps it. The answer goes through a DOM attribute, not the event's `detail`,
 because tweb's script runs in an isolated world and the DOM is all it shares with the page. Up to 300
 boxes are read per element.
+
+| field | type | meaning |
+|---|---|---|
+| `x`, `y`, `w`, `h` | number, CSS px | the target's box, relative to the element's own top-left corner (not the page, not device pixels) |
+| `label` | string, ≤200 chars | its name: what `tweb snapshot` prints for its ref |
+| `text` | string, ≤4000 chars | what it says: a canvas's text is pixels, so `v` cannot select it. A `v` pick of the target copies this with `y`/`Y`, and `tweb text @ref` returns it. Falls back to `label` |
+| `action` | `"dblclick"` | picking it double-clicks instead |
+
+The same boxes serve every picker: `f` clicks one, `v` points the mouse at one (the page's hover
+shows) and Enter clicks it, and `tweb snapshot` lists each as a `button` ref that `tweb click @ref`
+clicks. A box whose centre is off the element, off the viewport or under another element is
+skipped, so a page may answer with all its targets and let tweb keep the visible ones. The event is
+sent on every hint round, `v` and `snapshot` included, so a page that pans or zooms answers with
+where things are now.
+
+A canvas app that does not answer — Excalidraw, a map — is offered as a **grid**. A `<canvas>` at
+least 240x160 CSS px in view, whose cursor is not the default or which sets `touch-action: none`
+(itself or up to two parents), and which has no `data-tweb-targets` attribute, gets cells of about
+160px in the `f` round, each with a badge at its top-left and a faint edge. Picking a cell does not
+click: it splits the cell into up to 4x4 parts with one-letter labels, and the pointer moves to the
+middle of the region so the page's own hover shows what is there. Typing a part's letter narrows to
+it, and a part no bigger than 24px is clicked at its centre — on a 1086x549 atlas that is three
+picks. Enter clicks the middle of the region now shown, Backspace goes back out one level, Escape
+gives up. Only `f` gets the grid: a cell names nothing, so `v` and `snapshot` leave it out, and only
+in the top frame, where the refine keys arrive. Even an empty answer (`[]`) turns the grid off,
+since the page said where its targets are.
 
 A video's control bar is hidden behind hover, so before collecting hints the pointer is moved over the
 largest video to bring up **the controls the site draws itself**, and the hints attach to those real

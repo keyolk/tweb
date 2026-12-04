@@ -729,9 +729,9 @@ test("a frame draws exactly the targets it counted for a shared round", () => {
   for (const [name, source] of [["Electron", electron]]) {
     // Collecting again at draw time found more targets on a video page and pushed this
     // frame's labels into the next frame's block, so one label clicked in two places.
-    assert.match(source, /pendingHintTargets = interactiveTargets\(\);\s*\n\s*send\("hint-round", \{ count: pendingHintTargets\.length \}\);/,
+    assert.match(source, /pendingHintTargets = hintTargets\(\);\s*\n\s*send\("hint-round", \{ count: pendingHintTargets\.length \}\);/,
       `${name} counts one list and draws another`);
-    assert.match(source, /const targets = counted \? counted\.filter\(\(target\) => target\.element\.isConnected\) : interactiveTargets\(\);/,
+    assert.match(source, /const targets = counted \? counted\.filter\(\(target\) => target\.element\.isConnected\) : hintTargets\(\);/,
       `${name} re-collects hint targets after counting them`);
     assert.match(source, /if \(space && Number\.isFinite\(space\.count\)\) targets = targets\.slice\(0, space\.count\);/,
       `${name} can draw past its label block`);
