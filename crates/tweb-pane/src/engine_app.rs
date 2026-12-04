@@ -32,6 +32,14 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../../electron/png-encode.cjs"),
     ),
     (
+        "watch-stream.cjs",
+        include_str!("../../../electron/watch-stream.cjs"),
+    ),
+    (
+        "watch-encode-worker.cjs",
+        include_str!("../../../electron/watch-encode-worker.cjs"),
+    ),
+    (
         "deflate-policy.cjs",
         include_str!("../../../electron/deflate-policy.cjs"),
     ),

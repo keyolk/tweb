@@ -93,6 +93,13 @@ function stagingPath(target, pid = process.pid) {
 //
 // `paneId` names the socket. It is required rather than defaulted from the environment: a
 // default is what let the engine's own identity leak into a name that belongs to a pane.
+// A command whose answer is a stream rather than one reply returns `{ initial, [STREAM]: start }`.
+// The connection gets the initial reply, then `start(emit)` is called; every `emit(event)` is a line
+// with the request's id, and the function `start` returns runs when the connection closes. `start`'s
+// second argument reports the bytes the socket has not sent yet, so a producer can skip work for a
+// slow reader instead of queueing it.
+const STREAM = Symbol("tweb.agentStream");
+
 function startAgentServer({ paneId, socketOverride = null, dispatch, log = () => {} }) {
   const target = socketPath(paneId, { override: socketOverride });
   const staging = stagingPath(target);
@@ -129,11 +136,31 @@ function startAgentServer({ paneId, socketOverride = null, dispatch, log = () =>
       } catch (error) {
         return reply({ id: null, error: `malformed request: ${error.message}` });
       }
+      const id = request.id ?? null;
+      let result;
       try {
-        reply({ id: request.id ?? null, result: await dispatch(request.method, request.params || {}) });
+        result = await dispatch(request.method, request.params || {});
       } catch (error) {
-        reply({ id: request.id ?? null, error: String(error?.message || error) });
+        return reply({ id, error: String(error?.message || error) });
       }
+      if (!result || typeof result[STREAM] !== "function") return reply({ id, result });
+      reply({ id, result: result.initial ?? null });
+      if (socket.destroyed) return;
+      let stop = null;
+      try {
+        const backlog = () => (socket.destroyed ? Infinity : socket.writableLength);
+        stop = result[STREAM]((event) => {
+          reply({ id, ...event });
+          return backlog();
+        }, backlog);
+      } catch (error) {
+        return reply({ id, error: String(error?.message || error) });
+      }
+      // `close` rather than `end`: a laptop that vanished never sends a FIN through every hop,
+      // and the relay in between ends the socket when its heartbeat stops (`tweb __watch-relay`).
+      socket.once("close", () => {
+        try { if (typeof stop === "function") stop(); } catch (error) { log(`stream stop failed: ${error.message}`); }
+      });
     }
 
     function reply(payload) {
@@ -186,6 +213,7 @@ function startAgentServer({ paneId, socketOverride = null, dispatch, log = () =>
 }
 
 module.exports = {
+  STREAM,
   startAgentServer,
   socketPath,
   socketName,

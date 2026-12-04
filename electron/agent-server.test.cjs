@@ -191,3 +191,52 @@ test("a target that only fits before staging is refused rather than bound", asyn
   delete process.env.TWEB_AGENT_SOCKET;
   fs.rmSync(directory, { recursive: true, force: true });
 });
+
+test("a streamed answer sends its first reply, then events with the same id, and stops on close", async () => {
+  const { STREAM } = require("./agent-server.cjs");
+  const dir = temporaryDirectory();
+  const target = path.join(dir, "stream.sock");
+  let stopped = false;
+  let emitLater = null;
+  const server = startAgentServer({
+    paneId: "%stream",
+    socketOverride: target,
+    dispatch: async (method) => {
+      if (method !== "watch") throw new Error(`unknown ${method}`);
+      return {
+        initial: { token: "t1" },
+        [STREAM]: (emit) => {
+          emit({ event: "frame", n: 1 });
+          emitLater = emit;
+          return () => { stopped = true; };
+        },
+      };
+    },
+  });
+  await settle();
+  const lines = await new Promise((resolve) => {
+    const seen = [];
+    const client = net.connect(target, () => client.write(`${JSON.stringify({ id: 7, method: "watch" })}\n`));
+    client.setEncoding("utf8");
+    let buffer = "";
+    client.on("data", (chunk) => {
+      buffer += chunk;
+      for (let at = buffer.indexOf("\n"); at >= 0; at = buffer.indexOf("\n")) {
+        seen.push(JSON.parse(buffer.slice(0, at)));
+        buffer = buffer.slice(at + 1);
+        if (seen.length === 2) emitLater({ event: "frame", n: 2 });
+        if (seen.length === 3) { client.destroy(); resolve(seen); }
+      }
+    });
+    setTimeout(() => { client.destroy(); resolve(seen); }, 1500);
+  });
+  await settle();
+  server.close();
+  assert.deepEqual(lines, [
+    { id: 7, result: { token: "t1" } },
+    { id: 7, event: "frame", n: 1 },
+    { id: 7, event: "frame", n: 2 },
+  ]);
+  assert.equal(stopped, true, "closing the connection ends the stream");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
