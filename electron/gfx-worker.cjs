@@ -15,6 +15,7 @@ const { mkdirSync, renameSync, unlinkSync, writeFileSync } = require("node:fs");
 const { deflateSync } = require("node:zlib");
 const path = require("node:path");
 const { parentPort, workerData } = require("node:worker_threads");
+const { encodePng } = require("./png-encode.cjs");
 const os = require("node:os");
 
 const CHUNK = 3072;
@@ -22,6 +23,8 @@ const CHUNK = 3072;
 let lastFrameCompressed = false;
 let lastFrameShm = false;
 let lastShmError = null;
+// The last `bgra` frame's encode, surfaced on the reply for `tweb diag` (`frames.workerPng`).
+let lastEncode = null;
 
 // The shared-memory frame addon, when the engine decided this terminal takes `t=s` — see
 // shm-frames.cjs for who does and why. Loaded here, in the thread that writes frames; a load that
@@ -278,20 +281,33 @@ function rawCommands(message, bgra) {
 
 function frameCommands(message) {
   const pixels = Buffer.from(message.buffer, message.byteOffset, message.byteLength);
+  if (message.format === "bgra") {
+    // A remote pane's frame, encoded here rather than on the engine's main thread
+    // (png-encode.cjs). Level 6: within a few percent of Chromium's own PNG, which matters
+    // because these bytes cross the link.
+    const started = process.hrtime.bigint();
+    const encoded = encodePng(pixels, message.width, message.height, { halve: Boolean(message.halve), level: 6 });
+    lastEncode = { ms: Number(process.hrtime.bigint() - started) / 1e6, halved: encoded.width !== message.width };
+    return directOrFile(message, encoded.png);
+  }
   if (message.format === "raw") {
     // Raw needs a file: there is no escape-sequence fallback for 20MB of pixels, and the caller
     // only sends raw where it knows the terminal takes it. A failure propagates so the main
     // thread can count it and give raw up — see `noteRawFrameFailure`.
     return rawCommands(message, pixels);
   }
+  return directOrFile(message, pixels);
+}
+
+function directOrFile(message, png) {
   if (message.transport === "file") {
     try {
-      return fileCommands(message, pixels);
+      return fileCommands(message, png);
     } catch {
       // Direct transfer is slower but keeps rendering if the frame file cannot be written.
     }
   }
-  return directCommands(message, pixels);
+  return directCommands(message, png);
 }
 
 // The frame files this thread wrote, removed on exit. They are named after the engine pid, so
@@ -338,13 +354,16 @@ if (parentPort) {
     try {
       lastFrameCompressed = false;
       lastFrameShm = false;
+      lastEncode = null;
       const commands = message.type === "frame" ? frameCommands(message) : [];
       // `shmError` is sent once and cleared, so the engine counts consecutive failures rather
       // than re-reading one stale message on every frame.
       const shmError = lastShmError;
       lastShmError = null;
       const shm = lastFrameShm;
-      parentPort.postMessage({ type: "ready", paneKey, commands, compressed: lastFrameCompressed, shm, shmError });
+      const encodeMs = lastEncode?.ms;
+      const halved = lastEncode?.halved;
+      parentPort.postMessage({ type: "ready", paneKey, commands, compressed: lastFrameCompressed, shm, shmError, encodeMs, halved });
     } catch (error) {
       parentPort.postMessage({ type: "error", paneKey, message: error.message, commands: [] });
     } finally {

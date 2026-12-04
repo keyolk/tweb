@@ -28,6 +28,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../../electron/gfx-worker.cjs"),
     ),
     (
+        "png-encode.cjs",
+        include_str!("../../../electron/png-encode.cjs"),
+    ),
+    (
         "deflate-policy.cjs",
         include_str!("../../../electron/deflate-policy.cjs"),
     ),
