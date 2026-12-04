@@ -852,6 +852,7 @@ every `:` command with its arguments.
 | `t`, `O` | Open the new-tab fuzzy omnibox (open tabs plus the full visit history) |
 | `o` | Open the current-tab fuzzy omnibox (prefilled with the current URL) |
 | `ge` / `gE` | Edit the current URL here / in a new tab |
+| `gx` / `gX` | Open a link by hints / this page in the desktop's default browser (http, https and mailto only; on a remote terminal the URL is copied instead) |
 | `gu` / `gU` | Up one level of the URL / to its root |
 | `p` / `P` | Paste into the focused field, else open the clipboard URL here / in a new tab |
 | `x` / `X` | Close the current tab / restore the most recently closed tab |

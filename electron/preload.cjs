@@ -4075,6 +4075,7 @@ installPrintShim();
         O: () => showPrompt(true),
       }],
       ["ge · gE", "edit the current URL here · in a new tab"],
+      ["gx · gX", "open a link via hint in the default browser · this page there (right-click a link for the same)"],
       ["p · P", "with a field focused, paste into it · open the clipboard URL here · in a new tab", {
         p: () => pasteOrOpen(false),
         P: () => pasteOrOpen(true),
@@ -6204,8 +6205,11 @@ installPrintShim();
     const roots = collectRoots();
     const all = (selector) => roots.flatMap((root) => [...root.querySelectorAll(selector)]);
     let targets;
-    if (kind === "link") {
-      targets = uniqueVisibleTargets(all("a[href]").filter((link) => link.href), () => ({ kind: "link" }));
+    if (kind === "link" || kind === "link-external") {
+      // `gx` labels only what the default browser can take (context-menu.cjs `externalOpenable`):
+      // a `javascript:` link is a button in disguise and means nothing outside this page.
+      const fits = kind === "link" ? (link) => link.href : (link) => /^(https?|mailto):/i.test(link.href || "");
+      targets = uniqueVisibleTargets(all("a[href]").filter(fits), () => ({ kind: "link" }));
     } else if (kind === "code") {
       targets = uniqueVisibleTargets(all("pre,code")
         .filter((element) => !(isTag(element, "code") && element.closest("pre")) && element.textContent?.trim()),
@@ -6420,6 +6424,13 @@ installPrintShim();
     const targets = (counted || copyPickTargets(target)).filter((item) => item.element.isConnected);
     startPicker(targets, "hint", (item) => {
       send("hint-done");
+      // `gx` rides the copy round for its link labels; the pick goes to the default browser.
+      if (target === "link-external") {
+        const href = item.element.closest?.("a[href]")?.href || item.element.href;
+        if (href) send("open-external", href);
+        normalMode();
+        return;
+      }
       copyPickedTarget(target, item);
     }, space, "copy");
   }
@@ -7519,6 +7530,9 @@ installPrintShim();
       else if (key === "$") send("last-tab");
       else if (key === "u" || key === "U") goUpUrl(key === "U");
       else if (key === "e" || key === "E") showPrompt(key === "E", true);
+      // Vim's `gx`: the link under a label in the desktop's default browser; `gX` this page.
+      else if (key === "x") send("copy-round", { target: "link-external" });
+      else if (key === "X") send("open-page-external");
       // tweb's own: `m` is Vimium's set-mark, so taking audio back moved here.
       else if (key === "a") { send("reclaim-audio"); flash("audio"); }
       else return;
@@ -7583,7 +7597,7 @@ installPrintShim();
 
   // The engine opened a copy round; this frame answers with its targets.
   ipcRenderer.on("tweb-copy-round", (_event, target) => {
-    if (["image", "image-src", "code", "link"].includes(target)) startCopyRound(target);
+    if (["image", "image-src", "code", "link", "link-external"].includes(target)) startCopyRound(target);
   });
 
   // This frame's share of a hint round the engine has just divided up.

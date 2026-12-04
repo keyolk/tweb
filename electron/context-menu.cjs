@@ -13,6 +13,18 @@ function selectionLabel(text) {
   return clipped ? `Search for “${clipped}”` : "Search for the selected text";
 }
 
+// What the desktop's default browser can be handed. A `javascript:` or `data:` link means nothing
+// outside this page, and `file:` would name a file on the engine's machine, not the viewer's.
+const EXTERNAL_SCHEMES = new Set(["http:", "https:", "mailto:"]);
+
+function externalOpenable(url) {
+  try {
+    return EXTERNAL_SCHEMES.has(new URL(String(url || "")).protocol);
+  } catch {
+    return false;
+  }
+}
+
 function buildBrowserContextMenu(params, navigation = {}) {
   const editFlags = params?.editFlags || {};
   const mediaType = params?.mediaType || "none";
@@ -41,11 +53,17 @@ function buildBrowserContextMenu(params, navigation = {}) {
   }
 
   if (params?.linkURL) {
+    const external = externalOpenable(params.linkURL);
     appendGroup(items, [
       { label: "Open link in new tab", action: "open-link", enabled: true },
       { label: "Open link in this tab", action: "open-link-here", enabled: true },
-      { label: "Save link as", action: "save-link", enabled: true },
+      external && { label: "Open link in default browser", action: "open-link-external", enabled: true },
+    ]);
+    appendGroup(items, [
       { label: "Copy link address", action: "copy-link", enabled: true },
+      String(params.linkText || "").trim() && { label: "Copy link text", action: "copy-link-text", enabled: true },
+      { label: "Copy link as Markdown", action: "copy-link-markdown", enabled: true },
+      { label: "Save link as", action: "save-link", enabled: true },
     ]);
   }
 
@@ -71,9 +89,13 @@ function buildBrowserContextMenu(params, navigation = {}) {
     { label: "Reload", action: "reload", enabled: true },
   ]);
   appendGroup(items, [
+    { label: "Copy page address", action: "copy-page-url", enabled: true },
+    externalOpenable(navigation.pageURL) && { label: "Open page in default browser", action: "open-page-external", enabled: true },
+  ]);
+  appendGroup(items, [
     { label: "Inspect element", action: "inspect", enabled: true },
   ]);
   return items;
 }
 
-module.exports = { buildBrowserContextMenu };
+module.exports = { buildBrowserContextMenu, externalOpenable };
