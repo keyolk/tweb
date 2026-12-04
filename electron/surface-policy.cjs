@@ -91,6 +91,12 @@ const GEOMETRY_FREE_METHODS = new Set([
   "audio-sync",
   // A controller's heartbeat (agent-presence.cjs): it says who is linked, it does not look.
   "link",
+  // `tweb watch` keeps its own surface hold for as long as it is connected (main.cjs `addWatcher`),
+  // so its calls need none of their own. Taking one per keystroke would wait for a restored frame
+  // on every key a person types through a watch.
+  "watch",
+  "watch-control",
+  "watch-input",
   // `diag` reports the collapsed size as a fact about the pane. Restoring the surface to
   // answer it would make the one command that exists to describe engine state the one
   // command that changes it.

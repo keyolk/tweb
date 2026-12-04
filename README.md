@@ -200,6 +200,9 @@ tweb playbook write < coupang.md  # the lesson, into the site's file
 tweb daemon status
 tweb daemon restart
 
+# Look at the page an agent drives in a pane on a warren workspace, from this pane (see "Watching a pane")
+tweb watch default --pane %3
+
 # Hand a site that needs real Chrome to Chrome
 tweb chrome open https://argocd.example.com/
 
@@ -434,6 +437,44 @@ tweb split --ssh coder:owner/workspace http://localhost:3000         # without i
 - A tunnel that drops (three missed 15s keepalives) is not reconnected. Pages then fail with a
   proxy error; reopen the pane. `tweb diag --json` reports `remote` (destination, proxy, profile),
   and ssh's own stderr is in `~/.cache/tweb/logs/ssh-<pane>.log`.
+
+## Watching a pane from another machine (`tweb watch`)
+
+`tweb watch` shows the page that an agent drives in a tweb pane on another machine. The page is
+drawn in the pane where you run `tweb watch`. You attach when you need to look, and you leave
+with `q`. The agent's pane does not change.
+
+```sh
+tweb watch default --pane %3              # a pane on the warren workspace "default"
+tweb watch --via "ssh devbox" --pane %1   # any command that runs a program on that machine
+tweb watch --pane %5                      # a pane on this machine (a hidden one, for example)
+```
+
+- **Page frames, not terminal output.** The engine sends PNG frames of the active tab. Your tweb
+  scales them to your pane and draws them with your terminal's rules. The remote pane's escape
+  sequences never travel, so your tmux and the remote tmux do not have to agree on wrapping or
+  offsets.
+- **View only, until you take the input.** `c` takes the input. Keys, text (Korean included),
+  clicks and the wheel then go to the page. `Ctrl-]` gives the input back. While you hold it, the
+  agent's input commands (`click`, `press`, `type`, `navigate`, tab changes, `tweb action`) fail
+  with "a person has control of this pane". The agent's reads (`snapshot`, `text`, `screenshot`)
+  still work. Closing the viewer gives the input back too.
+- **A hidden pane is laid out while you watch.** A hidden pane normally collapses its surface
+  (see [Browser engines and frame policy](#browser-engines-and-frame-policy)). A watch keeps the
+  surface at full size for as long as it is connected. The pane's own terminal still gets no
+  frames.
+- **Frames are paced for the link.** The default is 4 frames per second (`--fps`, at most 15). A
+  slow link drops frames: the engine keeps only the newest one, and it waits while more than 2MB
+  is unsent.
+- **The far end ends with you.** The viewer runs `tweb __watch-relay` on the pane's machine. The
+  relay exits when its stdin closes, or after 30 seconds without the viewer's heartbeat. The
+  warren gateway does not end a non-TTY command when the laptop goes away, so the heartbeat is
+  what stops it.
+- **Both ends need this version.** A pane whose tweb is older answers that it does not know
+  `watch`. Update tweb on that machine and reopen the pane.
+
+Measured from a laptop to a warren workspace (aarch64), on a hidden pane: the first frame arrived
+1.1s after `tweb watch` started. A 1200x675 frame of a small test page was 21KB.
 
 ## Local Markdown
 

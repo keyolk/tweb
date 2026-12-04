@@ -26,4 +26,5 @@ clap = { version = "=4.5.48", features = ["derive"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 which = "6"
+libc = "0.2"
 url.workspace = true

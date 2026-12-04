@@ -62,7 +62,8 @@ const agentCdpAllowed = () => settings.get("agent.cdp") !== false;
 const { ENGINE_LABELS, engineBadgeModel, pinLists, pinTable, routeNavigation } = require("./engine-routing.cjs");
 const { engineKind } = require("./cdp/backend.cjs");
 const { PasteState, PASTE_START } = require("./paste-state.cjs");
-const { startAgentServer, runtimeDir } = require("./agent-server.cjs");
+const { startAgentServer, runtimeDir, STREAM } = require("./agent-server.cjs");
+const watchStream = require("./watch-stream.cjs");
 const { buildBrowserContextMenu, externalOpenable } = require("./context-menu.cjs");
 const { visibleTmuxClientTtys, parseVisibilityPush, hideTransition } = require("./tmux-visibility.cjs");
 const { normalizeUrl } = require("./url-normalization.cjs");
@@ -3738,6 +3739,258 @@ async function withAgentSurface(method, body, windows = currentWindows(), record
   }
 }
 
+
+// === tweb watch =======================================================================
+//
+// A person on another machine looks at the page this pane's agent drives, and can take the input
+// for a while. See electron/watch-stream.cjs for why a watcher gets PNG frames of the active tab
+// instead of this pane's terminal output.
+//
+// A watch is a second consumer of the active tab's paints, like the floating viewer's relay. It
+// holds the pane's surface open for as long as it is connected: an unattended pane is hidden, and
+// a hidden pane's surface is one pixel. The pane's own terminal output is unchanged — a hidden pane
+// still writes nothing to its tty (`queueFrame` gates on `visible`), so the hold paints for the
+// watcher alone.
+
+let watchEncoder = null;
+let watchEncodeSeq = 0;
+const watchEncodes = new Map();
+
+function watchEncoderWorker() {
+  if (watchEncoder) return watchEncoder;
+  const worker = new Worker(path.join(__dirname, "watch-encode-worker.cjs"));
+  worker.on("message", (message) => {
+    const done = watchEncodes.get(message.id);
+    watchEncodes.delete(message.id);
+    if (done) done(message);
+  });
+  worker.on("error", (error) => {
+    console.error(`tweb: watch encoder failed: ${error.message}`);
+    for (const done of watchEncodes.values()) done({ error: error.message });
+    watchEncodes.clear();
+    if (watchEncoder === worker) watchEncoder = null;
+  });
+  worker.unref();
+  watchEncoder = worker;
+  return worker;
+}
+
+function encodeWatchFrame(bitmap, width, height) {
+  return new Promise((resolve) => {
+    const id = ++watchEncodeSeq;
+    watchEncodes.set(id, resolve);
+    const buffer = bitmap.buffer.slice(bitmap.byteOffset, bitmap.byteOffset + bitmap.byteLength);
+    watchEncoderWorker().postMessage({ id, bitmap: buffer, width, height }, [buffer]);
+  });
+}
+
+function paneWatchers(record = currentPane()) {
+  if (!record.watchers) record.watchers = new Set();
+  return record.watchers;
+}
+
+function watcherFor(record, token) {
+  for (const watcher of record.watchers || []) if (watcher.token === token) return watcher;
+  return null;
+}
+
+function watchPageInfo(windows) {
+  const tab = windows?.win;
+  if (!tab || tab.isDestroyed()) return { url: "", title: "" };
+  return { url: tab.webContents.getURL(), title: tab.webContents.getTitle() };
+}
+
+function startWatch(params) {
+  const record = currentPane();
+  const windows = currentWindows();
+  const watcher = {
+    token: require("node:crypto").randomUUID(),
+    fps: watchStream.clampFps(params.fps),
+    max: { maxWidth: Number(params.maxWidth) || 0, maxHeight: Number(params.maxHeight) || 0 },
+    lastSentAt: 0,
+    busy: false,
+    pending: null,
+    timer: null,
+    emit: () => 0,
+    backlog: () => 0,
+  };
+  return {
+    initial: {
+      token: watcher.token,
+      fps: watcher.fps,
+      pane: record.paneId,
+      control: record.watchControl ? "person" : "agent",
+      ...watchPageInfo(windows),
+    },
+    [STREAM]: (emit, backlog) => {
+      watcher.emit = emit;
+      watcher.backlog = backlog;
+      withPaneScope(record, () => addWatcher(record, windows, watcher));
+      return () => withPaneScope(record, () => removeWatcher(record, windows, watcher));
+    },
+  };
+}
+
+function addWatcher(record, windows, watcher) {
+  const watchers = paneWatchers(record);
+  watchers.add(watcher);
+  if (watchers.size === 1) {
+    holdSurface(windows, Date.now(), watchStream.HOLD_TTL_MS);
+    // Renewed rather than re-taken: the hold is one, for however long the watch lasts.
+    record.watchHoldTimer = setInterval(() => {
+      windows.agentSurfaceHoldDeadline = Math.max(
+        windows.agentSurfaceHoldDeadline || 0, Date.now() + watchStream.HOLD_TTL_MS);
+    }, watchStream.HOLD_RENEW_MS);
+    record.watchHoldTimer.unref?.();
+    updatePaintingState();
+  }
+  console.error(`tweb: watch started on ${record.paneId} (${watchers.size} watching)`);
+  // The first frame now, not at the page's next paint: a static page may never paint again.
+  const tab = windows.win;
+  if (tab && !tab.isDestroyed()) {
+    try { tab.webContents.invalidate(); } catch (error) { void error; }
+  }
+}
+
+function removeWatcher(record, windows, watcher) {
+  const watchers = paneWatchers(record);
+  if (!watchers.delete(watcher)) return;
+  clearTimeout(watcher.timer);
+  watcher.timer = null;
+  watcher.pending = null;
+  // A person who closed the viewer while holding control gives it back; the agent is not left
+  // refused by a watch that is gone.
+  if (record.watchControl === watcher.token) setWatchControl(record, null);
+  if (watchers.size === 0) {
+    clearInterval(record.watchHoldTimer);
+    record.watchHoldTimer = null;
+    if (releaseSurface(windows)) updatePaintingState();
+  }
+  console.error(`tweb: watch ended on ${record.paneId} (${watchers.size} watching)`);
+}
+
+function setWatchControl(record, token) {
+  record.watchControl = token;
+  for (const watcher of record.watchers || []) {
+    watcher.emit({ event: "control", holder: token ? "person" : "agent", mine: Boolean(token) && watcher.token === token });
+  }
+  console.error(`tweb: ${record.paneId} input is now the ${token ? "person's (tweb watch)" : "agent's"}`);
+}
+
+// Called for every paint of the pane's active tab. Keeps the newest image per watcher, so a slow
+// encode or a slow link drops the frames in between instead of queueing them.
+function offerWatchFrame(image, tab) {
+  const record = currentPane();
+  if (!record.watchers?.size || !image || image.isEmpty()) return;
+  if (!watchStream.paintMatchesSurface(image.getSize(), tab.getContentSize())) return;
+  for (const watcher of record.watchers) queueWatchFrame(record, watcher, image);
+}
+
+function queueWatchFrame(record, watcher, image) {
+  watcher.pending = image;
+  if (watcher.busy || watcher.timer) return;
+  const delay = watchStream.sendDelay(Date.now(), watcher.lastSentAt, watcher.fps);
+  if (delay > 0) {
+    watcher.timer = setTimeout(() => {
+      watcher.timer = null;
+      withPaneScope(record, () => { void flushWatchFrame(record, watcher); });
+    }, delay);
+    return;
+  }
+  void flushWatchFrame(record, watcher);
+}
+
+async function flushWatchFrame(record, watcher) {
+  const image = watcher.pending;
+  if (!image || watcher.busy || !record.watchers?.has(watcher)) return;
+  // A link still carrying the last frame: try again shortly with whatever is newest then.
+  if (watcher.backlog() > watchStream.BACKLOG_BYTES) {
+    watcher.timer = setTimeout(() => {
+      watcher.timer = null;
+      withPaneScope(record, () => { void flushWatchFrame(record, watcher); });
+    }, 100);
+    return;
+  }
+  watcher.pending = null;
+  watcher.busy = true;
+  watcher.lastSentAt = Date.now();
+  // Read before the encode's await: the pane scope does not survive it.
+  const windows = currentWindows();
+  try {
+    const source = image.getSize();
+    const size = watchStream.fitWithin(source, watcher.max);
+    const scaled = size.width === source.width && size.height === source.height
+      ? image
+      : image.resize({ width: size.width, height: size.height, quality: "good" });
+    const encoded = await encodeWatchFrame(scaled.toBitmap(), size.width, size.height);
+    if (encoded.error) throw new Error(encoded.error);
+    if (record.watchers?.has(watcher)) {
+      watcher.emit({ event: "frame", width: size.width, height: size.height, png: encoded.png, ...watchPageInfo(windows) });
+    }
+  } catch (error) {
+    if (debugLogging) console.error(`tweb: watch frame failed: ${error.message}`);
+  } finally {
+    watcher.busy = false;
+    if (watcher.pending && !watcher.timer && record.watchers?.has(watcher)) {
+      withPaneScope(record, () => queueWatchFrame(record, watcher, watcher.pending));
+    }
+  }
+}
+
+function watchControl(params) {
+  const record = currentPane();
+  const watcher = watcherFor(record, params.token);
+  if (!watcher) throw new Error("no such watch on this pane");
+  if (params.take) {
+    if (record.watchControl && record.watchControl !== watcher.token) {
+      throw new Error("another person already has control of this pane");
+    }
+    if (record.watchControl !== watcher.token) setWatchControl(record, watcher.token);
+  } else if (record.watchControl === watcher.token) {
+    setWatchControl(record, null);
+  }
+  return { control: record.watchControl === watcher.token };
+}
+
+// Input from a watcher that holds control. Points arrive as fractions of the frame (see
+// `windowPoint`); keys and text go the way the agent's own `press` and `type` do.
+function watchInput(params) {
+  const record = currentPane();
+  const watcher = watcherFor(record, params.token);
+  if (!watcher) throw new Error("no such watch on this pane");
+  if (record.watchControl !== watcher.token) throw new Error("this watch is view-only; take control first");
+  const tab = agentTab();
+  switch (params.kind) {
+    case "key":
+      agentPressKey(String(params.key || ""), params.modifiers || []);
+      break;
+    case "text":
+      agentTypeText(String(params.text || ""));
+      break;
+    case "click": {
+      const { x, y } = watchStream.windowPoint(params, tab.getContentSize());
+      sendPointerEvent(tab, { type: "mouseMove", x, y });
+      sendPointerEvent(tab, { type: "mouseDown", x, y, button: "left", clickCount: 1, held: true });
+      sendPointerEvent(tab, { type: "mouseUp", x, y, button: "left", clickCount: 1 });
+      break;
+    }
+    case "wheel": {
+      const { x, y } = watchStream.windowPoint(params, tab.getContentSize());
+      const deltaY = Number(params.deltaY) || 0;
+      sendPointerEvent(tab, {
+        type: "mouseWheel", x, y, deltaX: 0, deltaY, modifiers: [],
+        wheel: {
+          deltaX: 0, deltaY, wheelTicksX: 0, wheelTicksY: Math.sign(deltaY),
+          accelerationRatioX: 0.5, accelerationRatioY: 0.5, hasPreciseScrollingDeltas: false,
+        },
+      });
+      break;
+    }
+    default:
+      throw new Error(`unknown watch input ${params.kind}`);
+  }
+  return { ok: true };
+}
 
 // === Audio ownership across panes ===================================================
 //
@@ -7450,6 +7703,11 @@ function agentDevice(params) {
 // answers with the page rather than with a one-pixel slice of it. The dispatch itself is
 // unchanged; `withAgentSurface` is a pass-through for a visible pane.
 function handleAgentCommand(method, params) {
+  // A person took the input through `tweb watch`: the agent waits, rather than clicking between
+  // their keystrokes. Its reads still answer, so it can follow what they did.
+  if (watchStream.refusesAgentInput(method, currentPane().watchControl)) {
+    throw new Error(watchStream.HUMAN_CONTROL_MESSAGE);
+  }
   // Recorded before the call runs: a click that takes seconds is driving the whole time.
   if (presenceLib.noteAgentCall(panePresence(), method, params, Date.now())) sendPresence();
   // An agent working a page counts as use, for the memory guard as much as a person does: a
@@ -7680,6 +7938,12 @@ async function dispatchAgentCommand(method, params) {
     case "press":
       agentPressKey(String(params.key || ""), params.modifiers || []);
       return { ok: true };
+    case "watch":
+      return startWatch(params);
+    case "watch-control":
+      return watchControl(params);
+    case "watch-input":
+      return watchInput(params);
     case "type":
       agentTypeText(String(params.text ?? ""));
       return { ok: true };
@@ -9421,6 +9685,9 @@ function configureTab(tab, initialZoomFactor = paneZoomFactor()) {
     // A floating tab's viewer draws the same frames. Second in line deliberately: the pane
     // is the primary surface and must not wait on the relay's JPEG encode.
     if (floatingTabs.has(tab)) relayFrameToDisplay(tab, image);
+    // And `tweb watch`, a third consumer of the same paint: the active tab only, since that is
+    // the page the agent is driving.
+    if (tab === currentWindows().win) offerWatchFrame(image, tab);
   });
 
   // A script-opened popup becomes a tab that KEEPS ITS OPENER. A link-opened one does not.

@@ -63,6 +63,8 @@ electron-check: electron-test ## Check the Electron JavaScript syntax
 	node --check electron/preload.cjs
 	node --check electron/gfx-worker.cjs
 	node --check electron/png-encode.cjs
+	node --check electron/watch-stream.cjs
+	node --check electron/watch-encode-worker.cjs
 	node --check electron/deflate-policy.cjs
 	node --check electron/tmux-passthrough.cjs
 	node --check electron/outer-tmux.cjs

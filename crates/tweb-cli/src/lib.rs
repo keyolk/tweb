@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod playbook;
 pub mod sites;
 pub mod skill;
+pub mod watch;
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -570,6 +571,29 @@ pub enum Command {
         #[command(subcommand)]
         action: DaemonAction,
     },
+    /// Look at the page an agent drives in a tweb pane on another machine, and take the input when
+    /// you have to. The page is drawn here, in this pane: view only until `c`, Ctrl-] gives the
+    /// input back, `q` quits.
+    Watch {
+        /// The warren workspace the pane is on (reached with `warren ssh`). Omit for this machine.
+        workspace: Option<String>,
+        /// The pane to watch, e.g. `%3`. Default: the only tweb pane there.
+        #[arg(long)]
+        pane: Option<String>,
+        /// Frames per second at most.
+        #[arg(long, default_value_t = 4)]
+        fps: u32,
+        /// A command that runs a program on the pane's machine instead of `warren ssh`, e.g.
+        /// `ssh devbox`.
+        #[arg(long, conflicts_with = "workspace")]
+        via: Option<String>,
+    },
+    /// internal: the far end of a `tweb watch`, run on the pane's machine.
+    #[command(name = "__watch-relay", hide = true)]
+    WatchRelayInternal {
+        #[arg(long)]
+        pane: Option<String>,
+    },
     /// A running pane's geometry, zoom, frame and input state.
     Diag {
         #[command(flatten)]
@@ -1119,6 +1143,20 @@ pub async fn run() -> Result<()> {
             DaemonAction::Stop => daemon::stop()?,
             DaemonAction::Restart => daemon::restart()?,
         },
+        Command::Watch {
+            workspace,
+            pane,
+            fps,
+            via,
+        } => {
+            let target = match (workspace, via) {
+                (Some(workspace), _) => watch::Target::Workspace(workspace),
+                (None, Some(via)) => watch::Target::Via(via),
+                (None, None) => watch::Target::Local,
+            };
+            watch::watch(target, pane.as_deref(), fps)?
+        }
+        Command::WatchRelayInternal { pane } => watch::relay(pane.as_deref())?,
         Command::Panes { agent } => agent::list_panes(agent.json)?,
         Command::Devtools { agent } => open_devtools(agent.pane.as_deref()).await?,
         Command::Action { done, agent, args } => {
