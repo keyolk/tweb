@@ -199,8 +199,31 @@ function acceptsRestoredPaint(size, expected, presented) {
   return Boolean(presented) && size.width === expected.width && size.height === expected.height;
 }
 
+// The device pixels to lay a pane's page out at.
+//
+// The frontend learns a cell's pixel size from the terminal (TIOCGWINSZ, then a `CSI 16t` query)
+// and sends 0x0 when nobody answers. That is every pane that has never had a tmux client: one
+// started in a detached session, the way `dispatch` and `hunt` sessions run agents on a warren
+// workspace. Measured on such a pane: `resize cells=160x44 pixels=0x0 logical=1x1`, and with it
+// `innerWidth x innerHeight` 1x1 and a 2x2 `tweb screenshot`, even while an agent held the surface
+// open. The cell count is known, so the page is laid out at a typical cell (8x16 CSS pixels) per
+// cell instead; the next resize with real pixels replaces it.
+const FALLBACK_CELL_CSS = { width: 8, height: 16 };
+
+function layoutPixels(viewport, scaleFactor) {
+  const width = Number(viewport?.width) || 0;
+  const height = Number(viewport?.height) || 0;
+  if (width > 1 && height > 1) return { width, height };
+  const cols = Number(viewport?.cols) || 0;
+  const rows = Number(viewport?.rows) || 0;
+  if (!(cols > 0 && rows > 0)) return { width, height };
+  const scale = Number(scaleFactor) > 0 ? Number(scaleFactor) : 1;
+  return { width: cols * FALLBACK_CELL_CSS.width * scale, height: rows * FALLBACK_CELL_CSS.height * scale };
+}
+
 module.exports = {
   surfacePlan,
+  layoutPixels,
   surfaceResizeNeeded,
   paintingTransition,
   agentNeedsGeometry,

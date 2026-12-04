@@ -132,7 +132,7 @@ const { isOrphaned, watchedPid, abandonedFrameFiles } = require("./orphan-watch.
 const {
   surfacePlan, surfaceResizeNeeded, paintingTransition, agentNeedsGeometry, agentSendsInput, INPUT_SETTLE_MS,
   restoredLayoutScript,
-  presentedFrameScript, acceptsRestoredPaint,
+  presentedFrameScript, acceptsRestoredPaint, layoutPixels,
 } = require("./surface-policy.cjs");
 const { pressEvents, typeSteps, typedKeys, parseChord } = require("./agent-key.cjs");
 const { pdfKeyAction, pdfViewportScript, findPdfFrame } = require("./pdf-frame.cjs");
@@ -3026,9 +3026,10 @@ function logicalContentSize(vp) {
   // Divide the CSS size by the scale, but render the offscreen output at that same scale so the
   // final bitmap lands as close as possible to the pane's real pixel size.
   const scaleFactor = renderScaleFactor();
+  const pixels = layoutPixels(vp, scaleFactor);
   return {
-    width: Math.max(1, Math.round(vp.width / scaleFactor)),
-    height: Math.max(1, Math.round(vp.height / scaleFactor)),
+    width: Math.max(1, Math.round(pixels.width / scaleFactor)),
+    height: Math.max(1, Math.round(pixels.height / scaleFactor)),
   };
 }
 
