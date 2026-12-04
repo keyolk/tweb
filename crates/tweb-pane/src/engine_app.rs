@@ -474,8 +474,13 @@ pub fn place_binary_files(directory: &Path) -> Result<()> {
 }
 
 /// The directory the embedded app code was unpacked into. If it already exists, it is used as is.
+/// Where this build's embedded app is unpacked, whether or not it has been yet.
+pub fn extracted_app_path() -> PathBuf {
+    cache_root().join(format!("app-{}", content_tag()))
+}
+
 pub fn extracted_app_dir() -> Result<PathBuf> {
-    let target = cache_root().join(format!("app-{}", content_tag()));
+    let target = extracted_app_path();
     // If main.cjs is there, treat it as complete. The swap below happens via rename, so a
     // half-written directory never appears under this name.
     if target.join("main.cjs").exists() {

@@ -107,9 +107,16 @@ pub fn render(response: &Response) -> String {
             protocol,
             engine,
             hosted_pane_count,
-        } => format!(
-            "pid {pid}\nsocket {socket}\nuptime_ms {uptime_ms}\npanes {pane_count}\ngenerations {generation_counter}\nprotocol {protocol}\nengine {engine}\nhosted {hosted_pane_count}"
-        ),
+            engine_app,
+        } => {
+            let mut text = format!(
+                "pid {pid}\nsocket {socket}\nuptime_ms {uptime_ms}\npanes {pane_count}\ngenerations {generation_counter}\nprotocol {protocol}\nengine {engine}\nhosted {hosted_pane_count}"
+            );
+            if let Some(app) = engine_app {
+                text.push_str(&format!("\nengine_app {app}"));
+            }
+            text
+        }
         Response::Error { message } => format!("error: {message}"),
     }
 }

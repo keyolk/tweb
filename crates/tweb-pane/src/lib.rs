@@ -1560,6 +1560,25 @@ fn electron_app_directory() -> Result<std::path::PathBuf> {
     engine_app::extracted_app_dir()
 }
 
+/// The engine app directory a pane started by this binary would name, found without unpacking or
+/// placing anything.
+///
+/// Public for `tweb daemon status`: a daemon keeps the engine app its first pane named for as
+/// long as it runs, so after `make install` it can still run the previous install's. The same
+/// precedence as `electron_app_directory`, minus the side effects a status query must not have.
+pub fn engine_app_dir_for_this_build() -> std::path::PathBuf {
+    let directory = std::env::current_dir().unwrap_or_default();
+    if let Ok(dir) = std::env::var("TWEB_ELECTRON_DIR") {
+        return absolute_from(std::path::PathBuf::from(dir), &directory);
+    }
+    for candidate in workspace_electron_dirs() {
+        if candidate.join("main.cjs").exists() && candidate.join("package.json").exists() {
+            return candidate;
+        }
+    }
+    engine_app::extracted_app_path()
+}
+
 /// Where an Electron executable already is, and every directory looked in on the way.
 fn locate_electron() -> (Option<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     if let Ok(path) = std::env::var("TWEB_ELECTRON") {

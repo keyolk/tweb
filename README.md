@@ -194,7 +194,9 @@ tweb playbook show                # what agents learned about the page's site
 tweb learn "buy the item with 쿠페이" --pane %3
 tweb playbook write < coupang.md  # the lesson, into the site's file
 
-# Supervisor status, stop and restart
+# Supervisor status, stop and restart. status ends with whether the engine runs this build's app:
+# a daemon keeps the app its first pane named, so after `make install` it says "stale engine"
+# until `tweb daemon restart` (make install prints the same warning)
 tweb daemon status
 tweb daemon restart
 
@@ -1126,7 +1128,7 @@ contradict them, but most of their mechanics were not re-exercised.
 | Device emulation | `tweb device` emulates a mobile viewport (iPhone 12, iPad, Pixel 5) via `enableDeviceEmulation`. `--reset` clears it. |
 | Combined capture | `tweb capture` returns console + network + screenshot in one call, so the logs and the picture describe the same moment. |
 | Inspect → agent | Inspect mode's `y`/`h`/`t` keys now send the element context (selector, HTML, text, bounding box, URL) to an agent as well as the clipboard — Orca design-mode parity. Exposed as `tweb inspect-element` (CLI) and `tweb_inspect_element` (MCP). `a` (or `--send`) pushes it into the agent pane as a bracketed paste with an element screenshot. |
-| Daemon control | `tweb daemon status` / `stop` / `restart` — the supervisor's pid, socket, uptime, pane count and engine state, plus a one-command restart that panes reattach from automatically. |
+| Daemon control | `tweb daemon status` / `stop` / `restart` — the supervisor's pid, socket, uptime, pane count and engine state, plus a one-command restart that panes reattach from automatically. `status` also says when the engine still runs an earlier install's app (`--stale-only` prints just that warning, which `make install` runs). |
 | Chrome handoff | `tweb chrome open <url>` hands a site that needs real Chrome (Okta Device Trust, etc.) to Chrome via tmux-chrome or `open -a`. Neither path reads or writes the Chrome profile. |
 
 ### What is broken today

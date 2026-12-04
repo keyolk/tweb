@@ -878,8 +878,14 @@ pub enum ChromeAction {
 
 #[derive(Subcommand, Debug)]
 pub enum DaemonAction {
-    /// Show the supervisor's pid, socket, uptime, pane count and engine state.
-    Status,
+    /// Show the supervisor's pid, socket, uptime, pane count and engine state, and whether its
+    /// engine runs this build's app or one from an earlier install.
+    Status {
+        /// Print only a warning when the engine runs another build's app; nothing otherwise, and
+        /// nothing when no daemon is running. For `make install`.
+        #[arg(long)]
+        stale_only: bool,
+    },
     /// Shut the supervisor down. Every hosted pane goes with it.
     Stop,
     /// Stop the supervisor and start a fresh one. Panes reattach on their next navigation.
@@ -1109,7 +1115,7 @@ pub async fn run() -> Result<()> {
             }
         },
         Command::Daemon { action } => match action {
-            DaemonAction::Status => daemon::status()?,
+            DaemonAction::Status { stale_only } => daemon::status(stale_only)?,
             DaemonAction::Stop => daemon::stop()?,
             DaemonAction::Restart => daemon::restart()?,
         },
