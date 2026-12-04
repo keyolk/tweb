@@ -7978,6 +7978,42 @@ installPrintShim();
     if (typeof message === "string" && message) flash(message, 2500);
   });
 
+  // A carry waiting for the person's answer (main.cjs `askCarry`). Its own host at the top of the
+  // page, not a badge in the corner: it asks for something, and the code it shows is the answer.
+  // Closed shadow root, so the page's scripts cannot read the code off it.
+  let carryHost = null;
+  let carryText = null;
+  ipcRenderer.on("tweb-carry", (_event, state) => {
+    if (!topFrame) return;
+    if (!state || typeof state.text !== "string") {
+      carryHost?.remove();
+      carryHost = null;
+      carryText = null;
+      return;
+    }
+    if (!carryHost?.isConnected) {
+      if (!document.documentElement) return;
+      const host = document.createElement("div");
+      host.id = "__tweb_carry__";
+      host.setAttribute("aria-hidden", "true");
+      host.style.cssText = "position:fixed;left:50%;top:8px;transform:translateX(-50%);z-index:2147483647;pointer-events:none;max-width:calc(100vw - 16px)";
+      const shadow = host.attachShadow({ mode: "closed" });
+      const bar = document.createElement("div");
+      bar.style.cssText = [
+        "box-sizing:border-box", "padding:6px 12px", "border:2px solid #fdd663", "border-radius:6px",
+        "background:#202124f2", "color:#fdd663", "box-shadow:0 2px 10px #000a",
+        "font:700 13px/18px ui-monospace,SFMono-Regular,Menlo,monospace", "white-space:normal",
+      ].join(";");
+      shadow.append(bar);
+      document.documentElement.append(host);
+      carryHost = host;
+      carryText = bar;
+    }
+    const typed = Number(state.typed) || 0;
+    const wrong = Number(state.wrong) || 0;
+    carryText.textContent = `⇄ ${state.text}${typed ? ` · ${"•".repeat(typed)}` : ""}${wrong ? ` · ${wrong} wrong` : ""}`;
+  });
+
   ipcRenderer.on("tweb-print-paper", (_event, result) => {
     if (!result) return;
     transferState = {

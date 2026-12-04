@@ -6,6 +6,7 @@
 
 pub mod action;
 pub mod agent;
+pub mod carry;
 pub mod chrome;
 pub mod config;
 pub mod daemon;
@@ -588,6 +589,31 @@ pub enum Command {
         #[arg(long, value_name = "COMMAND")]
         via: Option<String>,
     },
+    /// Web sessions: `carry` copies the laptop's cookies for chosen domains into a tweb pane on a
+    /// warren workspace, after the person confirms in the laptop pane.
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+    /// internal: which domains a workspace may receive (the laptop engine asks before a carry).
+    #[command(name = "__carry-plan", hide = true)]
+    CarryPlanInternal {
+        workspace: String,
+        domains: Vec<String>,
+    },
+    /// internal: sends the cookie list on stdin to the workspace's `__session-import`.
+    #[command(name = "__carry-push", hide = true)]
+    CarryPushInternal {
+        workspace: String,
+        #[arg(long)]
+        to_pane: Option<String>,
+    },
+    /// internal: the workspace end of a carry; one JSON line on stdin into the pane's engine.
+    #[command(name = "__session-import", hide = true)]
+    SessionImportInternal {
+        #[arg(long)]
+        pane: Option<String>,
+    },
     /// internal: the far end of a `tweb watch`, run on the pane's machine.
     #[command(name = "__watch-relay", hide = true)]
     WatchRelayInternal {
@@ -901,6 +927,27 @@ pub enum ChromeAction {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum SessionAction {
+    /// Copy the cookies for DOMAINS from this laptop's tweb into a tweb pane on WORKSPACE.
+    ///
+    /// Only domains listed under `[carry.workspaces.<WORKSPACE>] domains` in config.toml go, and
+    /// corporate sign-in domains (Google, Okta, Microsoft, Slack) never do unless `allow_sso`
+    /// names them. The laptop pane asks the person to type a two-letter code first. The cookies
+    /// arrive as session cookies: they are gone when the workspace engine restarts.
+    Carry {
+        workspace: String,
+        #[arg(required = true)]
+        domains: Vec<String>,
+        /// The laptop tweb pane whose profile holds the cookies (and shows the question).
+        #[arg(long)]
+        pane: Option<String>,
+        /// The workspace tweb pane to put them in. Default: the only tweb pane there.
+        #[arg(long)]
+        to_pane: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum DaemonAction {
     /// Show the supervisor's pid, socket, uptime, pane count and engine state, and whether its
     /// engine runs this build's app or one from an earlier install.
@@ -1157,6 +1204,19 @@ pub async fn run() -> Result<()> {
             watch::watch(target, pane.as_deref(), fps)?
         }
         Command::WatchRelayInternal { pane } => watch::relay(pane.as_deref())?,
+        Command::Session { action } => match action {
+            SessionAction::Carry {
+                workspace,
+                domains,
+                pane,
+                to_pane,
+            } => carry::carry(&workspace, &domains, pane.as_deref(), to_pane.as_deref())?,
+        },
+        Command::CarryPlanInternal { workspace, domains } => carry::plan(&workspace, &domains)?,
+        Command::CarryPushInternal { workspace, to_pane } => {
+            carry::push(&workspace, to_pane.as_deref())?
+        }
+        Command::SessionImportInternal { pane } => carry::import(pane.as_deref())?,
         Command::Panes { agent } => agent::list_panes(agent.json)?,
         Command::Devtools { agent } => open_devtools(agent.pane.as_deref()).await?,
         Command::Action { done, agent, args } => {

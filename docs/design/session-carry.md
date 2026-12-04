@@ -79,7 +79,7 @@ stdin 한 줄의 JSON이다. 필드는 CDP `Network.CookieParam`과 Electron `co
 
 | §4.7 규칙 | 구현 |
 |---|---|
-| 1. 프로필 통째 복사 금지, 허용 도메인만 | 엔진이 `cookies.get({domain})`을 도메인마다 부른다. 파일은 읽지 않는다. |
+| 1. 프로필 통째 복사 금지, 허용 도메인만 | 엔진이 자기 프로세스 안에서 `cookies.get({})`로 저장소를 읽고 허용 도메인 쿠키만 고른다. 고른 쿠키만 엔진 밖으로 나간다. 파일은 읽지 않는다. (`cookies.get({domain})`은 하위 host의 host-only 쿠키를 빠뜨렸다. e2e에서 확인) |
 | 2. stdin·Link로만 | 값은 엔진 → CLI(로컬 unix socket, 0600) → `warren ssh` 자식의 stdin으로만 간다. CLI는 값을 stdout·stderr·로그에 쓰지 않는다. 원격 `__session-import`는 개수만 출력한다. |
 | 3. 쓰기 직전에 | 미리 동기화하는 데몬은 만들지 않는다. 명령 한 번이 운반 한 번이다. 세션 쿠키라서 오래 남지 않는다. |
 | 4. 기록, 값은 기록 안 함 | 노트북 `~/.local/state/tweb/carry.log`와 workspace의 같은 경로에 JSON 줄을 쓴다: `{at, ws, pane, domains, count, skipped, by: "person"\|"agent-request", confirmed}` |

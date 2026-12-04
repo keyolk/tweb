@@ -465,7 +465,20 @@ pub fn get(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// `[carry.*]` says which cookies may leave this laptop (`tweb session carry`). The person edits
+/// it in the file; a command an agent can run must not widen it.
+fn refuse_carry_key(key: &str) -> Result<()> {
+    if key == "carry" || key.starts_with("carry.") {
+        anyhow::bail!(
+            "`{key}` is not set through `tweb config`: the person edits [carry.workspaces.<ws>] in {}",
+            path().display()
+        );
+    }
+    Ok(())
+}
+
 pub fn set(key: &str, raw: &str) -> Result<()> {
+    refuse_carry_key(key)?;
     let setting = find(key)?;
     let value = parse_input(&setting, raw)?;
     // Echo what was written, not what was typed: `yes` is stored as `true`.
@@ -481,6 +494,7 @@ pub fn set(key: &str, raw: &str) -> Result<()> {
 }
 
 pub fn unset(key: &str) -> Result<()> {
+    refuse_carry_key(key)?;
     let setting = find(key)?;
     let mut doc = read_document()?;
     if remove_in(&mut doc, key) {
@@ -563,6 +577,19 @@ pub fn edit() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn carry_keys_are_not_set_through_the_cli() {
+        for key in [
+            "carry",
+            "carry.workspaces.default.domains",
+            "carry.workspaces.default.allow_sso",
+        ] {
+            assert!(super::refuse_carry_key(key).is_err(), "{key}");
+            assert!(super::set(key, "[\".x.com\"]").is_err(), "{key}");
+        }
+        assert!(super::refuse_carry_key("carryover").is_ok());
+    }
+
     use super::*;
 
     fn doc(text: &str) -> DocumentMut {

@@ -1,0 +1,98 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const carry = require("./carry.cjs");
+
+test("cookies under an allowed entry are chosen; others are not", () => {
+  assert.equal(carry.cookieMatches(".airbusan.com", ".airbusan.com"), true);
+  assert.equal(carry.cookieMatches("www.airbusan.com", ".airbusan.com"), true);
+  assert.equal(carry.cookieMatches("airbusan.com", ".airbusan.com"), true);
+  assert.equal(carry.cookieMatches("evilairbusan.com", ".airbusan.com"), false);
+  assert.equal(carry.cookieMatches("www.example.com", "example.com"), false);
+  assert.equal(carry.cookieMatches("example.com", "example.com"), true);
+});
+
+test("a carried cookie loses its expiry and keeps its scope", () => {
+  const details = carry.importDetails({
+    domain: ".carry-test.example", path: "/a", name: "sid", value: "v", secure: true, httpOnly: true,
+    sameSite: "lax", expirationDate: 1999999999, hostOnly: false,
+  });
+  assert.deepEqual(details, {
+    url: "https://carry-test.example/a", name: "sid", value: "v", path: "/a", secure: true, httpOnly: true,
+    sameSite: "lax", domain: ".carry-test.example",
+  });
+  const hostOnly = carry.importDetails({ domain: "carry-test.example", path: "/", name: "h", value: "v", hostOnly: true });
+  assert.equal(hostOnly.domain, undefined);
+  assert.equal(hostOnly.url, "http://carry-test.example/");
+  assert.equal("expirationDate" in hostOnly, false);
+});
+
+test("partitioned cookies are counted and left behind, duplicates once", () => {
+  const cookies = [
+    { domain: ".carry-test.example", path: "/", name: "a", value: "1" },
+    { domain: ".carry-test.example", path: "/", name: "a", value: "1" },
+    { domain: ".carry-test.example", path: "/", name: "p", value: "2", partitionKey: { topLevelSite: "https://x" } },
+    { domain: ".other.example", path: "/", name: "o", value: "3" },
+  ];
+  const { carry: chosen, skipped } = carry.selectCookies(cookies, [".carry-test.example"]);
+  assert.deepEqual(chosen.map((c) => c.name), ["a"]);
+  assert.equal(skipped, 1);
+});
+
+test("presence decides between asking, asking with a banner, and refusing", () => {
+  assert.deepEqual(carry.presencePlan("present"), { ask: true, banner: false, timeoutMs: 30_000 });
+  assert.deepEqual(carry.presencePlan("reachable"), { ask: true, banner: true, timeoutMs: 60_000 });
+  assert.deepEqual(carry.presencePlan("absent"), { ask: false, banner: false, timeoutMs: 0 });
+  assert.equal(carry.presencePlan(undefined).banner, true);
+});
+
+test("the bar confirms on the code, refuses on Escape or three wrong pairs", () => {
+  let state = carry.newPrompt("kq");
+  state = carry.answerKey(state, "k");
+  assert.equal(state.outcome, null);
+  state = carry.answerKey(state, "Q");
+  assert.equal(state.outcome, "confirmed");
+
+  assert.equal(carry.answerKey(carry.newPrompt("kq"), "Escape").outcome, "refused");
+  let wrong = carry.newPrompt("kq");
+  for (const key of ["a", "b", "c", "d"]) wrong = carry.answerKey(wrong, key);
+  assert.equal(wrong.outcome, null);
+  assert.equal(wrong.wrong, 2);
+  wrong = carry.answerKey(carry.answerKey(wrong, "e"), "f");
+  assert.equal(wrong.outcome, "refused");
+  // Named keys other than Escape do nothing.
+  assert.equal(carry.answerKey(carry.newPrompt("kq"), "Enter").typed, "");
+});
+
+test("codes come from the unambiguous alphabet", () => {
+  for (let i = 0; i < 200; i += 1) {
+    const code = carry.newCode();
+    assert.match(code, /^[abcdefghjkmnpqrstuvwxyz]{2}$/);
+    assert.equal(carry.validCode(code), true);
+  }
+  for (const bad of ["", "k", "kqq", "KQ", "il", null]) assert.equal(carry.validCode(bad), false, String(bad));
+});
+
+test("while the bar is up only status answers an agent", () => {
+  const prompt = carry.newPrompt("kq");
+  for (const method of ["press", "type", "act", "screenshot", "snapshot", "eval", "navigate", "carry"]) {
+    assert.equal(carry.refusesDuringPrompt(method, prompt), true, method);
+  }
+  assert.equal(carry.refusesDuringPrompt("status", prompt), false);
+  assert.equal(carry.refusesDuringPrompt("press", null), false);
+});
+
+test("the workspace keeps only the carried fields, so no cookie becomes persistent", () => {
+  const details = carry.importableDetails({
+    url: "https://carry-test.example/", name: "sid", value: "v", domain: ".carry-test.example", path: "/",
+    secure: 1, httpOnly: true, sameSite: "lax", expirationDate: 1999999999, partitionKey: { topLevelSite: "x" },
+  });
+  assert.deepEqual(details, {
+    url: "https://carry-test.example/", name: "sid", value: "v", domain: ".carry-test.example", path: "/",
+    secure: true, httpOnly: true, sameSite: "lax",
+  });
+  assert.equal(carry.importableDetails({ url: "file:///etc/passwd", name: "a", value: "b" }), null);
+  assert.equal(carry.importableDetails({ url: "https://x.example/", name: "a" }), null);
+  assert.equal(carry.importableDetails({ url: "https://x.example/", name: "a", value: "b", sameSite: "bogus" }).sameSite, undefined);
+});

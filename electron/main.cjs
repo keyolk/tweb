@@ -37,7 +37,7 @@ const {
   writeFileSync,
   writeSync,
 } = require("node:fs");
-const { execFile, execFileSync } = require("node:child_process");
+const { execFile, execFileSync, spawn } = require("node:child_process");
 const { Worker } = require("node:worker_threads");
 const { AsyncLocalStorage } = require("node:async_hooks");
 const net = require("node:net");
@@ -64,6 +64,7 @@ const { engineKind } = require("./cdp/backend.cjs");
 const { PasteState, PASTE_START } = require("./paste-state.cjs");
 const { startAgentServer, runtimeDir, STREAM } = require("./agent-server.cjs");
 const watchStream = require("./watch-stream.cjs");
+const carryLib = require("./carry.cjs");
 const { buildBrowserContextMenu, externalOpenable } = require("./context-menu.cjs");
 const { visibleTmuxClientTtys, parseVisibilityPush, hideTransition } = require("./tmux-visibility.cjs");
 const { normalizeUrl } = require("./url-normalization.cjs");
@@ -7861,6 +7862,11 @@ function handleAgentCommand(method, params) {
   if (watchStream.refusesAgentInput(method, currentPane().watchControl)) {
     throw new Error(watchStream.HUMAN_CONTROL_MESSAGE);
   }
+  // A carry is asking the person (carry.cjs): input would answer it, and a screenshot, snapshot or
+  // eval would read its code off the bar. Only `status` and `link` answer until the person does.
+  if (carryLib.refusesDuringPrompt(method, currentPane().carryPrompt)) {
+    throw new Error(carryLib.PROMPT_REFUSAL);
+  }
   // Recorded before the call runs: a click that takes seconds is driving the whole time.
   if (presenceLib.noteAgentCall(panePresence(), method, params, Date.now())) sendPresence();
   // An agent working a page counts as use, for the memory guard as much as a person does: a
@@ -7901,6 +7907,274 @@ function noteUserInput() {
   const driving = presenceLib.presenceModel(panePresence(), Date.now()).driving;
   if (tab && !tab.isDestroyed()) sendToMainTabFrame(tab, "tweb-flash", `⚠ an agent is driving this page (${driving?.method ?? "agent"}) — your input races it`);
   console.error("tweb: user input while an agent is driving");
+}
+
+// --- `web.session.carry`: signed-in cookies to a workspace pane --------------------------------
+//
+// docs/design/session-carry.md. The rules are in carry.cjs and crates/tweb-cli/src/carry.rs;
+// this is the reading, the bar and the push. Cookie values go from `session.cookies.get` to the
+// stdin of `tweb __carry-push` and nowhere else: not a log line, an argument or an answer.
+
+const CARRY_AUDIT_PATH = path.join(os.homedir(), ".local", "state", "tweb", "carry.log");
+// Time for `warren ssh` to connect and the workspace engine to answer, after the person said yes.
+// With the 60s bar it stays under the CLI's 150s read timeout (agent.rs).
+const CARRY_PUSH_TIMEOUT_MS = 80_000;
+
+// Runs a hidden `tweb` subcommand and resolves with the last JSON line it printed. The failure is
+// its last stderr line: these subcommands print their reason there, never a cookie.
+function runTwebJson(args, input = null, timeoutMs = 20_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(twebBinary(), args, { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      reject(new Error(`tweb ${args[0]} took longer than ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      reject(new Error(`cannot run ${twebBinary()}: ${error.message}`));
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      const line = stdout.trim().split("\n").reverse().find((candidate) => candidate.trim().startsWith("{"));
+      if (code === 0 && line) {
+        try {
+          resolve(JSON.parse(line));
+          return;
+        } catch (error) {
+          // Falls through to the failure: an answer that is not JSON is no answer.
+        }
+      }
+      const reason = stderr.trim().split("\n").filter(Boolean).pop() || `exit ${code}`;
+      reject(new Error(reason.replace(/^(tweb: )?(error: |Error: )?/, "")));
+    });
+    child.stdin.on("error", () => {}); // ok: a child that exits early is reported by `close`.
+    child.stdin.end(input ?? "");
+  });
+}
+
+// `presence.py`'s answer for this pane (harness#10), or `unknown` when it cannot say.
+// `TWEB_PRESENCE_CMD` replaces it (a shell command; the pane is in `TWEB_PANE`), for tests.
+function carryPresence(paneId) {
+  const custom = process.env.TWEB_PRESENCE_CMD;
+  const [file, args] = custom
+    ? ["/bin/sh", ["-c", custom]]
+    : ["python3", [path.join(os.homedir(), ".claude", "hooks", "presence.py"), "--pane", paneId || "", "--json"]];
+  return new Promise((resolve) => {
+    execFile(file, args, { timeout: 5000, env: { ...process.env, TWEB_PANE: paneId || "" } }, (error, stdout) => {
+      if (error) {
+        resolve({ human: "unknown", why: error.message.split("\n")[0] });
+        return;
+      }
+      try {
+        const answer = JSON.parse(String(stdout).trim().split("\n").pop());
+        resolve({ human: String(answer.human || "unknown"), why: answer.why || null });
+      } catch (parseError) {
+        resolve({ human: "unknown", why: "presence printed no JSON" });
+      }
+    });
+  });
+}
+
+// A banner that says a carry is waiting and where. It never carries the code: the answer is read
+// off the bar in the pane, which is what keeps it a person at that pane. `TWEB_CARRY_BANNER_CMD`
+// replaces it (a shell command with `TWEB_BANNER_TITLE`, `TWEB_BANNER_MESSAGE`, `TWEB_PANE`).
+function ringCarryBanner(paneId, message) {
+  const title = "tweb carry is waiting";
+  const env = { ...process.env, TWEB_BANNER_TITLE: title, TWEB_BANNER_MESSAGE: message, TWEB_PANE: paneId || "" };
+  const custom = process.env.TWEB_CARRY_BANNER_CMD;
+  const hooks = path.join(os.homedir(), ".claude", "hooks");
+  const [file, args] = custom
+    ? ["/bin/sh", ["-c", custom]]
+    : ["python3", ["-c", "import os,sys; sys.path.insert(0, sys.argv[1]); from notify import banner; banner(os.environ['TWEB_BANNER_TITLE'], os.environ['TWEB_BANNER_MESSAGE'], os.environ.get('TWEB_PANE', ''))", hooks]];
+  execFile(file, args, { timeout: 10_000, env }, (error) => {
+    if (error && debugLogging) console.error(`tweb: carry banner failed: ${error.message}`);
+  });
+}
+
+function writeCarryAudit(entry) {
+  try {
+    mkdirSync(path.dirname(CARRY_AUDIT_PATH), { recursive: true });
+    appendFileSync(CARRY_AUDIT_PATH, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+  } catch (error) {
+    console.error(`tweb: could not record the carry in ${CARRY_AUDIT_PATH}: ${error.message}`);
+  }
+}
+
+// Shows the bar on the pane's active tab, and moves it when the person switches tabs: a key goes
+// to the pane whichever tab is in front, so the question has to be in front too.
+function renderCarryPrompt(prompt) {
+  const tab = currentWindows().win;
+  if (prompt.shownOn && prompt.shownOn !== tab && !prompt.shownOn.isDestroyed()) {
+    sendToMainTabFrame(prompt.shownOn, "tweb-carry", null);
+  }
+  prompt.shownOn = tab && !tab.isDestroyed() ? tab : null;
+  if (!prompt.shownOn) return;
+  const secondsLeft = Math.max(0, Math.ceil((prompt.deadline - Date.now()) / 1000));
+  sendToMainTabFrame(prompt.shownOn, "tweb-carry", {
+    text: carryLib.promptText({ ...prompt.info, code: prompt.state.code, secondsLeft }),
+    typed: prompt.state.typed.length,
+    wrong: prompt.state.wrong,
+  });
+}
+
+// Asks the person in this pane. Resolves `confirmed`, `refused` or `timeout`; one question per
+// pane at a time.
+function askCarry(pane, info, timeoutMs) {
+  return new Promise((resolve) => {
+    const crypto = require("node:crypto");
+    // `TWEB_CARRY_TEST_CODE` fixes the code for the e2e harness, which drives the bar with
+    // `tmux send-keys` and cannot read the picture. It is this engine's own environment: whoever
+    // sets it started the engine, and could read the profile's cookies directly anyway.
+    const testCode = carryLib.validCode(process.env.TWEB_CARRY_TEST_CODE) ? process.env.TWEB_CARRY_TEST_CODE : null;
+    const prompt = {
+      info,
+      state: carryLib.newPrompt(testCode || carryLib.newCode(() => crypto.randomInt(0, 1 << 30) / (1 << 30))),
+      deadline: Date.now() + timeoutMs,
+      shownOn: null,
+    };
+    prompt.finish = (outcome) => {
+      if (pane.carryPrompt !== prompt) return;
+      pane.carryPrompt = null;
+      clearTimeout(prompt.timer);
+      clearInterval(prompt.ticker);
+      if (prompt.shownOn && !prompt.shownOn.isDestroyed()) sendToMainTabFrame(prompt.shownOn, "tweb-carry", null);
+      resolve(outcome);
+    };
+    prompt.answer = (key) => {
+      prompt.state = carryLib.answerKey(prompt.state, key);
+      if (prompt.state.outcome) prompt.finish(prompt.state.outcome);
+      else renderCarryPrompt(prompt);
+    };
+    pane.carryPrompt = prompt;
+    prompt.timer = setTimeout(() => withPaneScope(pane, () => prompt.finish("timeout")), timeoutMs);
+    // Once a second: the countdown, and the bar again on a page that navigated under it.
+    prompt.ticker = setInterval(() => withPaneScope(pane, () => renderCarryPrompt(prompt)), 1000);
+    renderCarryPrompt(prompt);
+  });
+}
+
+// One key from the tty while the bar is up. Hangul under a Korean input source is the keys that
+// typed it (hangul-keys.cjs), as everywhere else in normal mode.
+function answerCarryKey(prompt, key, modifiers) {
+  if (key === "Escape") return prompt.answer("Escape");
+  if (modifiers.includes("control")) {
+    if (key === "c") prompt.answer("ctrl-c");
+    return;
+  }
+  if (modifiers.includes("meta") || modifiers.includes("alt") || key.length !== 1) return;
+  for (const typed of hangulKeys(key) || [key]) prompt.answer(typed);
+}
+
+async function carryCookies(params) {
+  const pane = currentPane();
+  const workspace = String(params?.workspace || "");
+  const requested = Array.isArray(params?.domains) ? params.domains.map(String) : [];
+  const toPane = params?.toPane ? String(params.toPane) : null;
+  const byAgent = params?.remote === true;
+  const paneId = tmuxPaneId();
+  const audit = {
+    at: Math.floor(Date.now() / 1000), side: "laptop", ws: workspace, pane: paneId, toPane,
+    domains: requested, by: byAgent ? "agent-request" : "person", confirmed: false,
+  };
+  try {
+    if (!workspace) throw new Error("name the workspace to carry to");
+    const tab = currentWindows().win;
+    if (!tab || tab.isDestroyed()) throw new Error("this pane has no page");
+    const engine = tabEngine(tab);
+    if (engine !== "electron") {
+      throw new Error(`carry reads cookies from the Electron engine; this tab is on ${engine} (open the site in an Electron tab)`);
+    }
+    if (pane.carryPrompt) throw new Error(carryLib.PROMPT_REFUSAL);
+    // agent-browser's CDP relay reaches the page without this socket, so the bar would not hold
+    // it off. Asked while one is open, the carry waits for the run to end instead.
+    if (currentWindows().actionRelay) throw new Error("an agent-browser run (`tweb action`) holds this pane; carry after it ends");
+
+    const plan = await runTwebJson(["__carry-plan", workspace, ...requested]);
+    const domains = Array.isArray(plan.domains) ? plan.domains : [];
+    audit.domains = domains;
+
+    let decision = { ask: true, banner: false, timeoutMs: carryLib.PRESENT_TIMEOUT_MS };
+    if (byAgent) {
+      const presence = await carryPresence(paneId);
+      audit.presence = presence.human;
+      decision = carryLib.presencePlan(presence.human);
+      if (!decision.ask) throw new Error("the person is not at the laptop");
+    }
+
+    // The whole store, filtered here: `cookies.get({ domain })` left out a host-only cookie on a
+    // subdomain (`www.` under `.example.com`), measured in the e2e. Only the allowed ones leave
+    // this process; reading the rest touches nothing outside it.
+    const found = await tab.webContents.session.cookies.get({});
+    const { carry, skipped } = carryLib.selectCookies(found, domains);
+    audit.count = carry.length;
+    audit.skipped = skipped;
+    if (!carry.length) throw new Error(`no cookies for ${domains.join(", ")} on this laptop: sign in here first`);
+
+    const info = { domains, count: carry.length, workspace, requester: byAgent ? "agent" : "person" };
+    if (decision.banner) ringCarryBanner(paneId, `carry ${domains.join(", ")} to ${workspace}: answer in pane ${paneId || "?"}`);
+    const outcome = await askCarry(pane, info, decision.timeoutMs);
+    audit.outcome = outcome;
+    if (outcome === "timeout") throw new Error("the person did not confirm the carry");
+    if (outcome !== "confirmed") throw new Error("the person refused the carry");
+    audit.confirmed = true;
+
+    const reply = await runTwebJson(
+      ["__carry-push", workspace, ...(toPane ? ["--to-pane", toPane] : [])],
+      JSON.stringify({ from: os.hostname(), cookies: carry }),
+      CARRY_PUSH_TIMEOUT_MS,
+    );
+    audit.imported = Number(reply.imported) || 0;
+    audit.failed = Number(reply.failed) || 0;
+    audit.ok = true;
+    sendToMainTabFrame(tab, "tweb-flash", `⇄ carried ${audit.imported} cookie${audit.imported === 1 ? "" : "s"} to ${workspace}`);
+    return { ok: true, carried: audit.imported, failed: audit.failed, skipped, domains, pane: reply.pane ?? toPane };
+  } catch (error) {
+    audit.ok = false;
+    audit.error = error.message;
+    throw error;
+  } finally {
+    writeCarryAudit(audit);
+  }
+}
+
+// The workspace end of a carry: the cookies `tweb __session-import` read from its stdin, into
+// this pane's Electron session as session cookies. Answers counts only.
+//
+// Refused on macOS unless `TWEB_CARRY_IMPORT=1`: the laptop is where cookies are read, not
+// written, and a workspace agent reaching the laptop socket through `tweb-laptop` must not be able
+// to plant a signed-in cookie in the person's own browser.
+async function importCarriedCookies(params) {
+  if (process.platform === "darwin" && process.env.TWEB_CARRY_IMPORT !== "1") {
+    throw new Error("this engine does not take carried cookies (it is the laptop end; set TWEB_CARRY_IMPORT=1 to test)");
+  }
+  const tab = currentWindows().win;
+  if (!tab || tab.isDestroyed()) throw new Error("open a page in this pane first");
+  const engine = tabEngine(tab);
+  if (engine !== "electron") throw new Error(`carried cookies go into the Electron engine; this tab is on ${engine}`);
+  const cookies = Array.isArray(params?.cookies) ? params.cookies : [];
+  const session = tab.webContents.session;
+  let imported = 0;
+  let failed = 0;
+  for (const cookie of cookies) {
+    const details = carryLib.importableDetails(cookie);
+    if (!details) {
+      failed += 1;
+      continue;
+    }
+    try {
+      await session.cookies.set(details);
+      imported += 1;
+    } catch (error) {
+      failed += 1;
+      // Electron's reason names the attribute it rejected, never the value.
+      if (debugLogging) console.error(`tweb: carried cookie refused: ${error.message}`);
+    }
+  }
+  return { imported, failed, pane: tmuxPaneId() };
 }
 
 // --- `tweb action`: agent-browser on this pane's tab ------------------------------------------
@@ -8101,6 +8375,10 @@ async function dispatchAgentCommand(method, params) {
       return watchView(params);
     case "watch-refresh":
       return watchRefresh(params);
+    case "carry":
+      return carryCookies(params);
+    case "carry-import":
+      return importCarriedCookies(params);
     case "type":
       agentTypeText(String(params.text ?? ""));
       return { ok: true };
@@ -11389,6 +11667,14 @@ function routeHintShortcut(tab, key, modifiers) {
 }
 
 function dispatchNamedKey(key, modifierMask = 1, eventKind = 1, textCodepoints = []) {
+  // While a carry asks, every key from the tty is the person's answer and none reaches the page.
+  // This is the only way in for an answer: an agent's `press`/`type` goes through
+  // `sendInputEvent`, never here, and is refused before that anyway (`handleAgentCommand`).
+  const carryPrompt = key ? currentPane().carryPrompt : null;
+  if (carryPrompt) {
+    if (eventKind !== 3) answerCarryKey(carryPrompt, key, electronModifiers(modifierMask));
+    return;
+  }
   if (!currentWindows().win || !key) return;
   const modifiers = electronModifiers(modifierMask);
   const pressed = eventKind !== 3;
@@ -11574,6 +11860,9 @@ function dispatchControlByte(byte, extraModifierBits = 0) {
 // formatting and attachments, which insertText cannot deliver. Terminals commonly
 // turn \n into \r on paste, so both sides are normalized before comparing.
 function dispatchPaste(text) {
+  // A paste is not typing the code: it would let a copied answer, or anything an agent put on the
+  // clipboard, through the bar.
+  if (currentPane().carryPrompt) return;
   if (!currentWindows().win || !text) return;
   noteUserInput();
   const contents = currentWindows().win.webContents;

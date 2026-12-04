@@ -59,6 +59,9 @@ test("main.cjs compares engine names only where an engine is chosen", () => {
     ["clearBrowsingData", "per-engine implementation"],
     // Where each engine's CDP endpoint is: Electron's own port, the engine Chrome's, none on WebKit.
     ["actionTarget", "per-engine implementation"],
+    // Carry reads and writes cookies through Electron's session API; the others are refused (§4).
+    ["carryCookies", "per-engine implementation"],
+    ["importCarriedCookies", "per-engine implementation"],
   ]);
   const lines = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8").split("\n");
   const offenders = [];
