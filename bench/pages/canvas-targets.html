@@ -30,5 +30,10 @@ cv.addEventListener("tweb:targets", () => {
   }))));
 });
 cv.addEventListener("click", (e) => { const n = pick(e); __log.push("click:" + (n ? n.name : "none")); });
+// What the canvas itself heard, as an atlas that hit-tests on pointerdown/pointerup would: a
+// click that reached <html> instead (a collapsed hidden pane) leaves no pointer entry here.
+for (const type of ["pointerdown", "pointerup"]) {
+  cv.addEventListener(type, (e) => { const n = pick(e); __log.push(type + ":" + (n ? n.name : "none")); });
+}
 cv.addEventListener("dblclick", (e) => { const n = pick(e); __log.push("dblclick:" + (n ? n.name : "none")); });
 </script>

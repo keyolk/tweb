@@ -3,7 +3,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert");
 const {
-  surfacePlan, surfaceResizeNeeded, paintingTransition, agentNeedsGeometry,
+  surfacePlan, surfaceResizeNeeded, paintingTransition, agentNeedsGeometry, agentSendsInput, INPUT_SETTLE_MS,
   restoredLayoutScript, presentedFrameScript, acceptsRestoredPaint, COLLAPSED_HEIGHT,
 } = require("./surface-policy.cjs");
 
@@ -345,4 +345,18 @@ test("a paint of another size is never the restored frame", () => {
   for (const size of [{ width: 1274, height: 2 }, { width: 0, height: 0 }, { width: 1200, height: 1344 }]) {
     assert.strictEqual(acceptsRestoredPaint(size, expected, true), false, JSON.stringify(size));
   }
+});
+
+// A hidden pane's `tweb click` on a canvas atlas: the hold closed when `act` returned, the surface
+// collapsed, and the queued click met a one-pixel page (target <html>, the canvas heard nothing).
+test("the methods that queue native input keep the surface restored after they return", () => {
+  for (const method of ["act", "press", "type"]) assert.strictEqual(agentSendsInput(method), true, method);
+  for (const method of ["snapshot", "eval", "screenshot", "fill", "diag", "", undefined]) {
+    assert.strictEqual(agentSendsInput(method), false, String(method));
+  }
+  // Long enough for a key that becomes a click in the preload, short against the 30s hold TTL.
+  assert.ok(INPUT_SETTLE_MS >= 500 && INPUT_SETTLE_MS <= 5000);
+  const main = require("node:fs").readFileSync(require("node:path").join(__dirname, "main.cjs"), "utf8");
+  const hold = main.slice(main.indexOf("async function withAgentSurface("), main.indexOf("// === Audio ownership"));
+  assert.match(hold, /if \(agentSendsInput\(method\)\) setTimeout\(release, INPUT_SETTLE_MS\);\s*else release\(\);/);
 });
