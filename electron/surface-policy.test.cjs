@@ -4,7 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert");
 const {
   surfacePlan, surfaceResizeNeeded, paintingTransition, agentNeedsGeometry, agentSendsInput, INPUT_SETTLE_MS,
-  restoredLayoutScript, presentedFrameScript, acceptsRestoredPaint, COLLAPSED_HEIGHT,
+  restoredLayoutScript, presentedFrameScript, acceptsRestoredPaint, COLLAPSED_HEIGHT, layoutPixels,
 } = require("./surface-policy.cjs");
 
 const LOGICAL = { width: 1440, height: 900 };
@@ -359,4 +359,14 @@ test("the methods that queue native input keep the surface restored after they r
   const main = require("node:fs").readFileSync(require("node:path").join(__dirname, "main.cjs"), "utf8");
   const hold = main.slice(main.indexOf("async function withAgentSurface("), main.indexOf("// === Audio ownership"));
   assert.match(hold, /if \(agentSendsInput\(method\)\) setTimeout\(release, INPUT_SETTLE_MS\);\s*else release\(\);/);
+});
+
+test("a pane whose terminal never gave its pixel size is laid out from its cells", () => {
+  // Measured: a pane in a detached tmux session sent cells=160x44 pixels=0x0.
+  assert.deepStrictEqual(layoutPixels({ cols: 160, rows: 44, width: 0, height: 0 }, 2), { width: 2560, height: 1408 });
+  assert.deepStrictEqual(layoutPixels({ cols: 160, rows: 44, width: 0, height: 0 }, 1), { width: 1280, height: 704 });
+  // Known pixels are kept as they are.
+  assert.deepStrictEqual(layoutPixels({ cols: 160, rows: 44, width: 2880, height: 1760 }, 2), { width: 2880, height: 1760 });
+  // Nothing to go on: unchanged, and the caller's floor of 1 applies.
+  assert.deepStrictEqual(layoutPixels({ width: 0, height: 0 }, 2), { width: 0, height: 0 });
 });
