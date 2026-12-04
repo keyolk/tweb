@@ -37,6 +37,10 @@ is no substitute: it targets an element, so it never asks which frame is under a
   canvas-hints  `f` on canvas-targets.html, three nodes drawn on one <canvas> that answers tweb's
                 `tweb:targets` event. ok = the page was asked, a badge sits on each node, typing
                 node b's label clicks node b and node c's double-clicks node c
+  hidden-click  canvas-targets.html with the pane HIDDEN (another tmux window selected), then
+                `tweb click` on node b's snapshot ref. ok = the canvas itself got pointerdown,
+                pointerup and click on node b. The hold used to close when the call returned, so
+                the queued click met a collapsed one-pixel page and went to <html>
   canvas-grid   `f` on canvas-grid.html, the same nodes on a canvas that declares nothing (cursor:
                 grab, touch-action: none, as a brief's atlas). ok = the canvas is offered as a grid,
                 and picking the cell under node b, then the part under it until it clicks, reaches
@@ -336,6 +340,36 @@ def canvas_hints(page):
     return detail["asked"] >= 2, detail
 
 
+def hidden_click(page):
+    """A declared canvas node clicked by ref while the pane is hidden reaches the canvas."""
+    tmux = ["tmux", "-L", page.pane.tmux]
+    subprocess.run(tmux + ["new-window", "-t", "feel"], check=True)
+    try:
+        deadline = time.time() + 5
+        visible = True
+        while time.time() < deadline and visible:
+            time.sleep(0.3)
+            code, out, _ = page.pane.agent("diag", timeout=10)
+            try:
+                visible = json.loads(out)["window"]["visible"]
+            except (ValueError, KeyError):
+                visible = True
+        code, out, err = page.pane.agent("snapshot", timeout=15)
+        ref = next((line.split()[0].lstrip("@") for line in out.splitlines() if '"node b"' in line), None)
+        detail = {"hidden": not visible, "ref": ref}
+        if visible or not ref:
+            return False, detail
+        page.eval("(() => { __log.length = 0; return 1; })()")
+        code, out, err = page.pane.agent("click", ref, timeout=15)
+        detail["click"] = out or err
+        log = page.settle(lambda log: {"pointerdown:b", "pointerup:b", "click:b"} <= set(log))
+        detail["log"] = log
+        return {"pointerdown:b", "pointerup:b", "click:b"} <= set(log), detail
+    finally:
+        subprocess.run(tmux + ["select-window", "-t", "feel:0"], check=False)
+        time.sleep(0.5)
+
+
 def grid_parts(page):
     """The refine overlay's parts now on screen: label and box. None while it is not up."""
     return page.eval("(() => { const h = document.getElementById('__tweb_grid__');"
@@ -404,10 +438,11 @@ def file_isolation(page):
 SCENARIOS = {"popover": popover, "frame-click": frame_click, "frame-drag": frame_drag, "page-drag": page_drag,
              "zoom-out-click": zoomed_click(2), "zoom-in-click": zoomed_click(-2), "host-zoom-click": host_zoom_click,
              "canvas-hints": canvas_hints, "canvas-grid": canvas_grid,
+             "hidden-click": hidden_click,
              "file-isolation": file_isolation}
 # The fixture each scenario runs on, when not the frame overlay. A `file:` entry is opened from disk,
 # not through the fixture server: the scenario is about what a local page can read.
-FIXTURES = {"canvas-hints": "canvas-targets.html", "canvas-grid": "canvas-grid.html", "host-zoom-click": "zoom-frame.html",
+FIXTURES = {"canvas-hints": "canvas-targets.html", "canvas-grid": "canvas-grid.html", "hidden-click": "canvas-targets.html", "host-zoom-click": "zoom-frame.html",
             "file-isolation": "file:" + str(REPO / "bench" / "pages" / "file-isolation" / "probe.html")}
 
 

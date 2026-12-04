@@ -129,7 +129,8 @@ const {
 } = require("./frame-rate-policy.cjs");
 const { isOrphaned, watchedPid, abandonedFrameFiles } = require("./orphan-watch.cjs");
 const {
-  surfacePlan, surfaceResizeNeeded, paintingTransition, agentNeedsGeometry, restoredLayoutScript,
+  surfacePlan, surfaceResizeNeeded, paintingTransition, agentNeedsGeometry, agentSendsInput, INPUT_SETTLE_MS,
+  restoredLayoutScript,
   presentedFrameScript, acceptsRestoredPaint,
 } = require("./surface-policy.cjs");
 const { pressEvents, typeSteps, typedKeys, parseChord } = require("./agent-key.cjs");
@@ -3688,7 +3689,12 @@ async function withAgentSurface(method, body, windows = currentWindows(), record
     // `releaseSurface` keeps the frame until the LAST hold closes, so an overlapping call —
     // `wait` polling for ten seconds while a screenshot runs — is not left holding null and
     // falling back to the capturePage that was unreliable here.
-    if (releaseSurface(windows)) updatePaintingState();
+    //
+    // Except after input: the events are still queued when the call returns, and collapsing now
+    // would hand them a one-pixel page (see `agentSendsInput`). The release waits for them.
+    const release = () => { if (releaseSurface(windows)) updatePaintingState(); };
+    if (agentSendsInput(method)) setTimeout(release, INPUT_SETTLE_MS);
+    else release();
   }
 }
 

@@ -109,6 +109,25 @@ function agentNeedsGeometry(method) {
   return typeof method === "string" && method.length > 0 && !GEOMETRY_FREE_METHODS.has(method);
 }
 
+// The agent methods that end by queueing native input (`sendInputEvent`): a click at a point
+// (`act`), a key (`press`), typed text (`type`). The call returns as soon as the events are
+// queued, and the renderer handles them a frame or more later. Releasing the hold on return
+// collapsed the surface first, so the page met the click at innerHeight=1: every point was off
+// the viewport and the events went to <html>. Measured on a hidden pane's canvas atlas, `tweb
+// click` on a declared node: pointerdown, mousedown, pointerup and click all at (33,130) with
+// target HTML, `innerHeight` 1 in the pointerdown listener, and the canvas heard nothing. A key
+// is the same, one step removed: `f` then a label picks in the preload, which asks main for a
+// native click after the `press` that typed the label has already returned.
+const INPUT_METHODS = new Set(["act", "press", "type"]);
+// How long the surface stays restored after an input method returns: a few frames for the
+// queued events, plus the preload's own round trip when a key turns into a click.
+const INPUT_SETTLE_MS = 1000;
+
+/// Whether `method` queues native input that the page handles after the call returns.
+function agentSendsInput(method) {
+  return INPUT_METHODS.has(method);
+}
+
 // The script a restoring hold runs in the page, to wait until the restored size has
 // actually been applied to the layout.
 //
@@ -179,6 +198,8 @@ module.exports = {
   surfaceResizeNeeded,
   paintingTransition,
   agentNeedsGeometry,
+  agentSendsInput,
+  INPUT_SETTLE_MS,
   restoredLayoutScript,
   presentedFrameScript,
   acceptsRestoredPaint,
