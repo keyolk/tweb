@@ -761,8 +761,19 @@ pub fn stale_engine_notice(engine_app: &str, own_tag: &str) -> Option<String> {
 }
 
 /// Run one command and print it.
-pub fn run(pane: Option<&str>, method: &str, params: Value, as_json: bool) -> Result<()> {
+pub fn run(pane: Option<&str>, method: &str, mut params: Value, as_json: bool) -> Result<()> {
+    let remote = agent_is_remote();
+    // A pane on another machine (TWEB_AGENT_REMOTE, set by warren's `tweb-laptop`) would write
+    // the file on its own disk: ask for the bytes and write them here instead.
+    let local_file = if remote {
+        take_output_path(method, &mut params)
+    } else {
+        None
+    };
     let mut result = request(pane, method, params)?;
+    if let Some(path) = local_file {
+        keep_output_here(method, &path, &mut result)?;
+    }
     // What no engine can see: the other engines on this profile. A pane's own engine beside the
     // daemon's splits the profile's storage locks (see doctor `profile engines`).
     if method == "diag" {
@@ -791,10 +802,99 @@ pub fn run(pane: Option<&str>, method: &str, params: Value, as_json: bool) -> Re
     } else {
         print!("{}", render_for_agent(method, &result));
     }
-    if takes_picture(method) {
+    // A remote engine is another machine's install: comparing it with this one says nothing.
+    if takes_picture(method) && !remote {
         warn_if_engine_is_stale(pane);
     }
     Ok(())
+}
+
+/// The agent socket reaches a pane on another machine (warren's `tweb-laptop` sets this).
+fn agent_is_remote() -> bool {
+    std::env::var("TWEB_AGENT_REMOTE").is_ok_and(|value| value == "1")
+}
+
+/// Removes the output path of a command that writes a file, so the engine returns the bytes.
+fn take_output_path(method: &str, params: &mut Value) -> Option<String> {
+    if !matches!(method, "screenshot" | "full-screenshot" | "pdf" | "capture") {
+        return None;
+    }
+    let path = params.get("path")?.as_str()?.to_string();
+    params.as_object_mut()?.remove("path");
+    Some(path)
+}
+
+/// Writes the bytes a remote engine returned to `path` here and makes the result read as if the
+/// engine had written the file, so the command prints what it prints for a local pane.
+fn keep_output_here(method: &str, path: &str, result: &mut Value) -> Result<()> {
+    let holder = if method == "capture" {
+        result.get_mut("screenshot")
+    } else {
+        Some(&mut *result)
+    };
+    let key = if method == "pdf" { "pdf" } else { "png" };
+    let Some(holder) = holder.and_then(Value::as_object_mut) else {
+        bail!("the pane returned no {key} for {method}");
+    };
+    let Some(Value::String(encoded)) = holder.remove(key) else {
+        bail!("the pane returned no {key} for {method}");
+    };
+    let bytes = decode_base64(&encoded).context("the pane's bytes are not base64")?;
+    std::fs::write(path, &bytes).with_context(|| format!("writing {path}"))?;
+    holder.insert("path".to_string(), json!(path));
+    if method == "pdf" {
+        holder.insert("size".to_string(), json!(bytes.len()));
+    } else if let Some(size) = png_size(&bytes) {
+        holder
+            .entry("size")
+            .or_insert(json!({ "width": size.0, "height": size.1 }));
+    }
+    Ok(())
+}
+
+/// Standard base64 with padding, as the engine's `Buffer.toString("base64")` writes it.
+fn decode_base64(text: &str) -> Result<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = text
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace() && *byte != b'=')
+        .collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks(4) {
+        let mut acc = 0u32;
+        for (index, byte) in chunk.iter().enumerate() {
+            let Some(bits) = value(*byte) else {
+                bail!("invalid base64 byte {byte:#x}");
+            };
+            acc |= bits << (18 - 6 * index);
+        }
+        let produced = match chunk.len() {
+            4 => 3,
+            3 => 2,
+            2 => 1,
+            _ => bail!("truncated base64"),
+        };
+        out.extend_from_slice(&acc.to_be_bytes()[1..1 + produced]);
+    }
+    Ok(out)
+}
+
+/// Width and height from a PNG's IHDR, which always comes first.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let read = |at: usize| -> Option<u32> { Some(u32::from_be_bytes(bytes[at..at + 4].try_into().ok()?)) };
+    Some((read(16)?, read(20)?))
 }
 
 /// Asks the pane which app its engine runs and says so on stderr when it is not this build's.
@@ -1281,6 +1381,53 @@ mod tests {
         .expect_err("a page exception must fail the call");
         assert!(error.to_string().contains("TypeError"), "{error}");
         server.join().expect("server");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A 1x1 PNG, as `Buffer.toString("base64")` writes it.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn decode_base64_reads_padded_and_unpadded() {
+        assert_eq!(super::decode_base64("aGk=").unwrap(), b"hi");
+        assert_eq!(super::decode_base64("aGk").unwrap(), b"hi");
+        assert_eq!(super::decode_base64("aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
+        assert!(super::decode_base64("a$==").is_err());
+        let png = super::decode_base64(PNG).unwrap();
+        assert_eq!(super::png_size(&png), Some((1, 1)));
+    }
+
+    #[test]
+    fn a_remote_pane_is_asked_for_bytes_and_the_file_is_written_here() {
+        let dir = std::env::temp_dir().join(format!("tweb-remote-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("s.png").to_string_lossy().into_owned();
+
+        let mut params = json!({ "path": shot });
+        assert_eq!(super::take_output_path("screenshot", &mut params), Some(shot.clone()));
+        assert_eq!(params, json!({}), "the engine must not get a path on its own disk");
+        let mut result = json!({ "png": PNG });
+        super::keep_output_here("screenshot", &shot, &mut result).unwrap();
+        assert_eq!(result["path"], json!(shot));
+        assert_eq!(result["size"], json!({ "width": 1, "height": 1 }));
+        assert!(result.get("png").is_none());
+        assert_eq!(std::fs::read(&shot).unwrap()[..4], *b"\x89PNG");
+
+        let cap = dir.join("c.png").to_string_lossy().into_owned();
+        let mut result = json!({ "console": [], "screenshot": { "png": PNG } });
+        super::keep_output_here("capture", &cap, &mut result).unwrap();
+        assert_eq!(result["screenshot"]["path"], json!(cap));
+
+        let pdf = dir.join("p.pdf").to_string_lossy().into_owned();
+        let mut result = json!({ "pdf": "JVBERg==" });
+        super::keep_output_here("pdf", &pdf, &mut result).unwrap();
+        assert_eq!(result["size"], json!(4));
+        assert_eq!(std::fs::read(&pdf).unwrap(), b"%PDF");
+
+        // Commands that write nothing keep their parameters.
+        let mut params = json!({ "path": "x" });
+        assert_eq!(super::take_output_path("text", &mut params), None);
+        assert_eq!(params, json!({ "path": "x" }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

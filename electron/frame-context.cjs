@@ -92,6 +92,9 @@ function createFrameContext(record, { frameRate = 30 } = {}) {
     // reason: as a module-level counter it summed every pane's compressions and reported the sum
     // to each of them.
     compressedWholeFrames: 0,
+    workerEncodes: 0,
+    workerEncodeMs: null,
+    workerHalved: false,
     // Whole frames that went out through shared memory (`t=s`), and which ring slot the next one
     // takes. Per pane because the object names are: two panes sharing a slot counter would hand
     // each other's names to the terminal. See shm-frames.cjs.

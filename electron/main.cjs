@@ -958,6 +958,19 @@ const frameTransportReason = process.env.TWEB_FRAME_TRANSPORT_REASON
   || (process.env.TWEB_FRAME_TRANSPORT ? "TWEB_FRAME_TRANSPORT" : "default");
 // The terminal is on another machine: whole frames are paced by the bytes they put on the link.
 const remoteTerminal = process.env.TWEB_REMOTE_TERMINAL === "1";
+// A remote pane's whole frame is a PNG, and `toPNG()` is synchronous on this thread: 400ms p50 at
+// 2560x1312 on a loaded warren workspace, which held the pane near 2.5fps and froze input for as
+// long (frame probe `bitmap`). So the worker encodes it (png-encode.cjs) from the `toBitmap()`
+// copy instead. `TWEB_WORKER_PNG=0` puts the encode back here.
+const workerPngFrames = remoteTerminal && process.env.TWEB_WORKER_PNG !== "0";
+// And above this many pixels it encodes the frame at half size: the terminal scales it into the
+// same cells (`c=`/`r=`), the bytes on the link drop by about half and the encode by three
+// quarters, and the text is a little softer. `TWEB_REMOTE_SCALE=full` keeps every frame whole.
+const REMOTE_HALVE_PIXELS = 1_500_000;
+const remoteHalving = process.env.TWEB_REMOTE_SCALE !== "full";
+function halvesRemoteFrame(size) {
+  return workerPngFrames && remoteHalving && size.width * size.height >= REMOTE_HALVE_PIXELS;
+}
 
 // Where a pane's whole frames are staged for the terminal to read.
 //
@@ -1796,15 +1809,30 @@ if (outerTmux.path) {
   // The first tick applies the state found at startup even though it did not change: a pane
   // outside a local tmux has no tmux push to fold a hidden laptop pane into its visibility.
   let applied = false;
-  const timer = setInterval(() => {
+  const tick = () => {
     const previous = outerTmuxState();
     const changed = outerTmux.refresh();
     if (!changed && applied) return;
     applied = true;
     if (changed) console.error(`tweb: outer tmux ${describeOuterTmux(outerTmuxState(), outerTmux.path)}`);
     applyOuterTmuxChange(previous, outerTmuxState());
-  }, OUTER_TMUX_POLL_MS);
+  };
+  const timer = setInterval(tick, OUTER_TMUX_POLL_MS);
   timer.unref();
+  // The interval alone added up to a second to every laptop window switch, on top of the
+  // companion's own poll: the pane stayed blank (or showed the other window) that long after
+  // the switch. A directory watch reacts as the file is renamed into place; the interval stays,
+  // because a file nobody rewrites must still go stale, and a watch can miss events.
+  try {
+    const name = path.basename(outerTmux.path);
+    const watcher = require("node:fs").watch(path.dirname(outerTmux.path), (_event, changed) => {
+      if (!changed || changed === name) tick();
+    });
+    watcher.on("error", () => watcher.close());
+    watcher.unref();
+  } catch (error) {
+    console.error(`tweb: outer tmux watch unavailable (${error.message}); polling every ${OUTER_TMUX_POLL_MS}ms`);
+  }
 }
 
 function syncTmuxVisibility() {
@@ -1973,6 +2001,7 @@ function sendGfxFrameToWorker(frame, frames = currentFrames()) {
       format: frame.format || "png",
       width: frame.width,
       height: frame.height,
+      halve: frame.format === "bgra" && halvesRemoteFrame({ width: frame.width, height: frame.height }),
       transport: frameTransport,
       filePath: frameFilePathFor(frames, frame.format),
       shmName: frame.format === "raw" ? nextShmFrameName(frames) : null,
@@ -2132,6 +2161,11 @@ gfxWorker.on("message", (message) => {
   // Counted after the routing, not before it: the key is what says whose compression this was,
   // and a count taken above would land on whichever pane happened to ask for its diag.
   if (message?.type !== "error" && message?.compressed) frames.compressedWholeFrames += 1;
+  if (message?.type !== "error" && Number.isFinite(message?.encodeMs)) {
+    frames.workerEncodes += 1;
+    frames.workerEncodeMs = nextWireEstimate(frames.workerEncodeMs, message.encodeMs);
+    frames.workerHalved = Boolean(message.halved);
+  }
   noteShmFrameResult(message, frames);
   // Scoped to the pane the completion belongs to: dispatching the queue reads the frame-rate state
   // and the window, and doing that against another pane's is how one pane's frame lands in
@@ -2806,6 +2840,12 @@ function sendFrameNow(image, generation, queuedAt = 0n) {
       const bitmap = image.toBitmap();
       currentFrames().imageTransferred = true;
       transferFrame(bitmap, generation, "raw", size, { flushed, encoded: frameProbeMark(), queuedAt });
+      return;
+    }
+    if (workerPngFrames) {
+      const bitmap = image.toBitmap();
+      currentFrames().imageTransferred = true;
+      transferFrame(bitmap, generation, "bgra", size, { flushed, encoded: frameProbeMark(), queuedAt });
       return;
     }
     // Hand the base64 conversion and the terminal write off to a worker once the PNG exists.
@@ -6345,6 +6385,12 @@ function agentDiagnostics() {
       // the wire. Remotely, `wire.perWhole` against `remoteBudget` is what sets `tiers.max`.
       remoteTerminal,
       remoteBudget: remoteTerminal ? REMOTE_BYTE_BUDGET : null,
+      // The worker's PNG encode of a remote whole frame (png-encode.cjs): how many, the running
+      // estimate of one, and whether the last went at half size. Null where frames are not
+      // encoded there.
+      workerPng: workerPngFrames
+        ? { frames: currentFrames().workerEncodes, ms: currentFrames().workerEncodeMs, halved: currentFrames().workerHalved }
+        : null,
       wire: {
         whole: currentFrames().wholeWireBytes,
         patches: currentFrames().patchWireBytes,
