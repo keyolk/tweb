@@ -112,13 +112,14 @@ domains = [".airbusan.com", ".samsungfire.com"]
 
 실측(japan 세션): tweb 프로필 쿠키 1,930개 중 1,922개가 `value` 칸에 평문이다.
 
-원인: tweb은 패키징하지 않은 Electron을 쓴다. Electron fuse `EnableCookieEncryption`(FuseV1Options 1번)의 기본값은 꺼짐이다. tweb은 이미 같은 방법으로 7번 fuse(`GrantFileProtocolExtraPrivileges`)를 끈다(`crates/tweb-pane/src/engine_app.rs`).
+원인: tweb은 패키징하지 않은 Electron을 쓴다. Electron fuse `EnableCookieEncryption`의 기본값은 꺼짐이다. tweb은 이미 같은 방법으로 7번 fuse(`GrantFileProtocolExtraPrivileges`)를 끈다(`crates/tweb-pane/src/engine_app.rs`).
 
 고치는 방법:
-1. `engine_app.rs`의 fuse 처리에서 1번을 `'1'`로 바꾼다. ad-hoc 재서명은 지금처럼 한다.
+1. `engine_app.rs`의 fuse 처리에서 `EnableCookieEncryption` 자리를 `'1'`로 바꾼다. ad-hoc 재서명은 지금처럼 한다.
 2. 켜면 Chromium이 macOS Keychain의 "<앱 이름> Safe Storage" 키로 새 쿠키를 암호화한다.
 
 확인할 것 (구현 PR에서 실측):
+- `EnableCookieEncryption`의 fuse wire 위치. 기억으로는 1번이지만 확인하지 않았다. 확인된 값은 7번(`GrantFileProtocolExtraPrivileges`)뿐이다. Electron 43의 `FuseV1Options` 순서와 대조한 뒤에 바이트를 바꾼다. 틀리면 매일 쓰는 프로필에서 다른 fuse가 켜진다.
 - 첫 실행 때 Keychain 접근 확인창이 뜨는지. ad-hoc 서명은 Electron 버전마다 바뀌므로 Electron을 올릴 때마다 다시 뜰 수 있다.
 - 기존 평문 행을 그대로 읽는지, 언제 암호화된 행으로 다시 쓰는지 [추정: 읽기는 되고, 다시 쓰기는 쿠키가 바뀔 때]. 다시 쓰지 않으면 한 번 옮겨 쓰는 단계가 필요하다.
 - 사용자가 Keychain 접근을 거부하면 모든 로그인이 풀리는지. 풀린다면 켜기 전에 doctor 검사와 안내를 넣는다.
