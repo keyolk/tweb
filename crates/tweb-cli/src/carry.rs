@@ -152,8 +152,9 @@ pub fn plan(workspace: &str, domains: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Where `__carry-push` sends to: `TWEB_CARRY_VIA` (a command that runs a program on the
-/// workspace, for tests and non-warren hosts) or the warren workspace itself.
+/// Where `__carry-push` sends to: `TWEB_CARRY_VIA`, or the warren workspace itself. Like
+/// `tweb watch --via`, it is a command prefix that receives the remote command as one argument
+/// and runs it on the workspace (`ssh host`, `sh -c` for this machine in tests).
 fn push_target(workspace: &str) -> Target {
     match std::env::var("TWEB_CARRY_VIA") {
         Ok(via) if !via.trim().is_empty() => Target::Via(via),
