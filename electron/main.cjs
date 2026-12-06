@@ -3785,6 +3785,48 @@ function encodeWatchFrame(bitmap, width, height) {
   });
 }
 
+let watchViewSequence = 0;
+function nextWatchViewAt() {
+  watchViewSequence += 1;
+  return watchViewSequence;
+}
+
+// Lays the page out for the person watching, or back for the pane once nobody is (see
+// `watchStream.personViewport`). The pane's own size keeps arriving in RESIZE lines meanwhile and is
+// kept in `record.paneViewport`, so the pane gets it back exactly.
+function refreshWatchViewport(record = currentPane()) {
+  const frames = currentFrames();
+  // While a person's layout is applied, `frames.viewport` is theirs and the pane's waits aside.
+  const pane = record.watchViewport ? record.paneViewport : frames.viewport;
+  const scale = renderScaleFactor();
+  const panePixels = pane?.cols > 0 ? layoutPixels(pane, scale).width / pane.cols : 0;
+  const cellPixels = panePixels > 0 ? panePixels : 8 * scale;
+  const person = watchStream.personViewport(record.watchers, record.watchControl, cellPixels);
+  if (person) {
+    if (!record.watchViewport) record.paneViewport = pane;
+    const same = record.watchViewport
+      && ["cols", "rows", "width", "height"].every((key) => record.watchViewport[key] === person[key]);
+    if (same) return;
+    record.watchViewport = person;
+    console.error(`tweb: ${record.paneId} is laid out for the person watching: ${person.cols}x${person.rows} cells`);
+    applyViewport(person);
+  } else if (record.watchViewport) {
+    record.watchViewport = null;
+    console.error(`tweb: ${record.paneId} is laid out for its own pane again`);
+    if (record.paneViewport) applyViewport(record.paneViewport);
+  }
+}
+
+// What `status` tells an agent about people watching this pane: how many, who has the input, and
+// the viewport the page has for them (null while it has the pane's own).
+function watchSummary(record = currentPane()) {
+  return {
+    watchers: record.watchers?.size || 0,
+    input: record.watchControl ? "person" : "agent",
+    viewport: record.watchViewport ? { ...record.watchViewport, for: "person" } : null,
+  };
+}
+
 function paneWatchers(record = currentPane()) {
   if (!record.watchers) record.watchers = new Set();
   return record.watchers;
@@ -3808,7 +3850,21 @@ function startWatch(params) {
     token: require("node:crypto").randomUUID(),
     fps: watchStream.clampFps(params.fps),
     max: { maxWidth: Number(params.maxWidth) || 0, maxHeight: Number(params.maxHeight) || 0 },
+    // The watcher's screen; while it is the person's, the page is laid out for it.
+    view: watchStream.watchView(params.view),
+    viewAt: nextWatchViewAt(),
+    lastPng: null,
+    // The viewer edits its image in place (`a=f`), so it can be sent patches (watch-stream.cjs).
+    patches: params.patches === true,
+    // The size of the whole frame the viewer holds, which patches edit; null until one is sent.
+    base: null,
+    // What changed since the last frame or patch went: a rectangle, or FULL_DAMAGE.
+    damage: watchStream.FULL_DAMAGE,
     lastSentAt: 0,
+    // For the timings each frame and patch carries (`ms`): when the oldest paint it holds came,
+    // and when this watcher's last input did.
+    pendingSince: 0,
+    inputAt: 0,
     busy: false,
     pending: null,
     timer: null,
@@ -3821,6 +3877,8 @@ function startWatch(params) {
       fps: watcher.fps,
       pane: record.paneId,
       control: record.watchControl ? "person" : "agent",
+      // Tells a viewer that asked for patches it gets them, and that `watch-refresh` exists.
+      patches: watcher.patches,
       ...watchPageInfo(windows),
     },
     [STREAM]: (emit, backlog) => {
@@ -3846,6 +3904,7 @@ function addWatcher(record, windows, watcher) {
     updatePaintingState();
   }
   console.error(`tweb: watch started on ${record.paneId} (${watchers.size} watching)`);
+  refreshWatchViewport(record);
   // The first frame now, not at the page's next paint: a static page may never paint again.
   const tab = windows.win;
   if (tab && !tab.isDestroyed()) {
@@ -3868,6 +3927,7 @@ function removeWatcher(record, windows, watcher) {
     if (releaseSurface(windows)) updatePaintingState();
   }
   console.error(`tweb: watch ended on ${record.paneId} (${watchers.size} watching)`);
+  refreshWatchViewport(record);
 }
 
 function setWatchControl(record, token) {
@@ -3876,21 +3936,44 @@ function setWatchControl(record, token) {
     watcher.emit({ event: "control", holder: token ? "person" : "agent", mine: Boolean(token) && watcher.token === token });
   }
   console.error(`tweb: ${record.paneId} input is now the ${token ? "person's (tweb watch)" : "agent's"}`);
+  refreshWatchViewport(record);
 }
 
 // Called for every paint of the pane's active tab. Keeps the newest image per watcher, so a slow
-// encode or a slow link drops the frames in between instead of queueing them.
-function offerWatchFrame(image, tab) {
+// encode or a slow link drops the frames in between instead of queueing them. The dirty rectangles
+// of the paints in between are kept, though: a patch has to cover all of them.
+function offerWatchFrame(image, tab, dirty) {
   const record = currentPane();
   if (!record.watchers?.size || !image || image.isEmpty()) return;
-  if (!watchStream.paintMatchesSurface(image.getSize(), tab.getContentSize())) return;
-  for (const watcher of record.watchers) queueWatchFrame(record, watcher, image);
+  if (!watchStream.paintMatchesSurface(image.getSize(), tab.getContentSize())) {
+    // Its change is not in any later paint's dirty rectangle, so the next one goes whole.
+    for (const watcher of record.watchers) watcher.damage = watchStream.FULL_DAMAGE;
+    return;
+  }
+  for (const watcher of record.watchers) {
+    watcher.damage = watchStream.addDamage(watcher.damage, dirty);
+    queueWatchFrame(record, watcher, image);
+  }
+}
+
+// The rectangle the pending paint would go out as, or null for a whole frame. Only an unscaled
+// frame is patched: the dirty rectangle is in the paint's pixels, which are the viewer's only then.
+function watchPatchRect(watcher, image) {
+  if (!watcher.patches || !watcher.base) return null;
+  const source = image.getSize();
+  const size = watchStream.fitWithin(source, watcher.max);
+  if (size.width !== source.width || size.height !== source.height) return null;
+  return watchStream.patchRect(watcher.damage, source, watcher.base);
 }
 
 function queueWatchFrame(record, watcher, image) {
   watcher.pending = image;
+  if (!watcher.pendingSince) watcher.pendingSince = Date.now();
   if (watcher.busy || watcher.timer) return;
-  const delay = watchStream.sendDelay(Date.now(), watcher.lastSentAt, watcher.fps);
+  // A patch is not paced (see DEFAULT_FPS in watch-stream.cjs).
+  const delay = watchPatchRect(watcher, image)
+    ? 0
+    : watchStream.sendDelay(Date.now(), watcher.lastSentAt, watcher.fps);
   if (delay > 0) {
     watcher.timer = setTimeout(() => {
       watcher.timer = null;
@@ -3912,23 +3995,54 @@ async function flushWatchFrame(record, watcher) {
     }, 100);
     return;
   }
+  const patch = watchPatchRect(watcher, image);
   watcher.pending = null;
+  watcher.damage = null;
   watcher.busy = true;
-  watcher.lastSentAt = Date.now();
+  const started = Date.now();
+  const waited = watcher.pendingSince ? started - watcher.pendingSince : 0;
+  watcher.pendingSince = 0;
+  // Where a viewer's lag goes: the paint waiting for its turn, the encode, and the key before it.
+  const timing = () => {
+    const now = Date.now();
+    const input = watcher.inputAt && now - watcher.inputAt < 5000 ? now - watcher.inputAt : null;
+    return { wait: waited, encode: now - started, input, at: now };
+  };
+  if (!patch) watcher.lastSentAt = Date.now();
   // Read before the encode's await: the pane scope does not survive it.
   const windows = currentWindows();
   try {
-    const source = image.getSize();
-    const size = watchStream.fitWithin(source, watcher.max);
-    const scaled = size.width === source.width && size.height === source.height
-      ? image
-      : image.resize({ width: size.width, height: size.height, quality: "good" });
-    const encoded = await encodeWatchFrame(scaled.toBitmap(), size.width, size.height);
-    if (encoded.error) throw new Error(encoded.error);
-    if (record.watchers?.has(watcher)) {
-      watcher.emit({ event: "frame", width: size.width, height: size.height, png: encoded.png, ...watchPageInfo(windows) });
+    if (patch) {
+      const encoded = await encodeWatchFrame(image.crop(patch).toBitmap(), patch.width, patch.height);
+      if (encoded.error) throw new Error(encoded.error);
+      if (record.watchers?.has(watcher)) {
+        // The viewer's image is no longer the last whole frame, so that one may be sent again.
+        watcher.lastPng = null;
+        watcher.emit({
+          event: "patch", x: patch.x, y: patch.y, width: patch.width, height: patch.height,
+          frameWidth: watcher.base.width, frameHeight: watcher.base.height, png: encoded.png,
+          ms: timing(),
+        });
+      }
+    } else {
+      const source = image.getSize();
+      const size = watchStream.fitWithin(source, watcher.max);
+      const scaled = size.width === source.width && size.height === source.height
+        ? image
+        : image.resize({ width: size.width, height: size.height, quality: "good" });
+      const encoded = await encodeWatchFrame(scaled.toBitmap(), size.width, size.height);
+      if (encoded.error) throw new Error(encoded.error);
+      // A repaint that changed nothing (a caret, a timer) is not sent again: a 1.5MB PNG ten times a
+      // second filled the link and made the viewer replace its image with itself.
+      if (record.watchers?.has(watcher) && encoded.png !== watcher.lastPng) {
+        watcher.lastPng = encoded.png;
+        watcher.emit({ event: "frame", width: size.width, height: size.height, png: encoded.png, ms: timing(), ...watchPageInfo(windows) });
+      }
+      watcher.base = { width: size.width, height: size.height };
     }
   } catch (error) {
+    // What this one would have carried is not known to be on screen: the next goes whole.
+    watcher.damage = watchStream.FULL_DAMAGE;
     if (debugLogging) console.error(`tweb: watch frame failed: ${error.message}`);
   } finally {
     watcher.busy = false;
@@ -3936,6 +4050,22 @@ async function flushWatchFrame(record, watcher) {
       withPaneScope(record, () => queueWatchFrame(record, watcher, watcher.pending));
     }
   }
+}
+
+// A viewer that dropped patches (its pane was off screen) or redraws from scratch asks for the
+// whole page again.
+function watchRefresh(params) {
+  const record = currentPane();
+  const watcher = watcherFor(record, params.token);
+  if (!watcher) throw new Error("no such watch on this pane");
+  watcher.base = null;
+  watcher.lastPng = null;
+  watcher.damage = watchStream.FULL_DAMAGE;
+  const tab = currentWindows().win;
+  if (tab && !tab.isDestroyed()) {
+    try { tab.webContents.invalidate(); } catch (error) { void error; }
+  }
+  return { ok: true };
 }
 
 function watchControl(params) {
@@ -3953,6 +4083,20 @@ function watchControl(params) {
   return { control: record.watchControl === watcher.token };
 }
 
+// A watcher's screen changed size (its pane was resized or zoomed).
+function watchView(params) {
+  const record = currentPane();
+  const watcher = watcherFor(record, params.token);
+  if (!watcher) throw new Error("no such watch on this pane");
+  watcher.view = watchStream.watchView(params.view);
+  watcher.viewAt = nextWatchViewAt();
+  if (Number(params.maxWidth) > 0 && Number(params.maxHeight) > 0) {
+    watcher.max = { maxWidth: Number(params.maxWidth), maxHeight: Number(params.maxHeight) };
+  }
+  refreshWatchViewport(record);
+  return { viewport: record.watchViewport };
+}
+
 // Input from a watcher that holds control. Points arrive as fractions of the frame (see
 // `windowPoint`); keys and text go the way the agent's own `press` and `type` do.
 function watchInput(params) {
@@ -3960,6 +4104,7 @@ function watchInput(params) {
   const watcher = watcherFor(record, params.token);
   if (!watcher) throw new Error("no such watch on this pane");
   if (record.watchControl !== watcher.token) throw new Error("this watch is view-only; take control first");
+  watcher.inputAt = Date.now();
   const tab = agentTab();
   switch (params.kind) {
     case "key":
@@ -3967,6 +4112,13 @@ function watchInput(params) {
       break;
     case "text":
       agentTypeText(String(params.text || ""));
+      break;
+    // The person's keys as their terminal sent them, into the same decoder as this pane's own
+    // keyboard: `f`, `v`, the palette and every other pane key work as if they sat at this pane.
+    // `key` and `text` above go to the page alone, which typed an `f` into it instead.
+    case "raw":
+      if (!/^(?:[0-9a-f]{2})+$/i.test(String(params.hex || ""))) throw new Error("watch raw input is not hex");
+      feedPaneInput(String(params.hex));
       break;
     case "click": {
       const { x, y } = watchStream.windowPoint(params, tab.getContentSize());
@@ -7945,6 +8097,10 @@ async function dispatchAgentCommand(method, params) {
       return watchControl(params);
     case "watch-input":
       return watchInput(params);
+    case "watch-view":
+      return watchView(params);
+    case "watch-refresh":
+      return watchRefresh(params);
     case "type":
       agentTypeText(String(params.text ?? ""));
       return { ok: true };
@@ -8087,6 +8243,9 @@ async function dispatchAgentCommand(method, params) {
         tabs: agentTabList(),
         // Exceptions this engine caught instead of crashing or showing a dialog; see `noteUncaught`.
         engineErrors: engineErrorSummary(),
+        // People watching through `tweb watch`. While `input` is "person" the agent's input is
+        // refused; while `viewport` is set the page is laid out for their screen, not this pane.
+        watch: watchSummary(),
       };
     // A peer says the claim changed. Nothing is returned and nothing is trusted — the
     // claim file is still the truth, this only saves waiting for the next poll.
@@ -9688,7 +9847,7 @@ function configureTab(tab, initialZoomFactor = paneZoomFactor()) {
     if (floatingTabs.has(tab)) relayFrameToDisplay(tab, image);
     // And `tweb watch`, a third consumer of the same paint: the active tab only, since that is
     // the page the agent is driving.
-    if (tab === currentWindows().win) offerWatchFrame(image, tab);
+    if (tab === currentWindows().win) offerWatchFrame(image, tab, dirty);
   });
 
   // A script-opened popup becomes a tab that KEEPS ITS OPENER. A link-opened one does not.
@@ -12092,7 +12251,12 @@ function handleTargetedCommand(command, target) {
     markInteractionActivity();
     // An absent origin means "leave the anchor where it is". Normalising it to 0,0 would
     // re-anchor the pane at the window's top-left, i.e. draw it over its neighbours.
-    applyViewport(command.viewport, command.origin === undefined ? currentFrames().origin : command.origin);
+    const record = currentPane();
+    if (command.viewport) record.paneViewport = command.viewport;
+    // While a person watches, the page keeps their layout; the pane's new size waits in
+    // `paneViewport` for them to leave. The origin still moves with the pane.
+    applyViewport(record.watchViewport || command.viewport,
+      command.origin === undefined ? currentFrames().origin : command.origin);
     return;
   }
 
@@ -12105,25 +12269,30 @@ function handleTargetedCommand(command, target) {
   }
 
   if (command.kind === "input") {
-    reconcileDestroyedTabs();
-    inputTrace.mark("in", { hex: command.hex });
-    markInteractionActivity();
-    if (isKeyboardInput(command.hex)) boostKeyEcho();
-    const input = inputState();
-    if (input.flushTimer) {
-      clearTimeout(input.flushTimer);
-      input.flushTimer = null;
-    }
-    // The escape sequence's raw bytes. Being pre-decoding, it separates "the
-    // terminal never sent it" from "it arrived but was not understood" — this log
-    // is how tmux re-encoding ESC[5020~ into ESC[91;3u5020~ was found. Logging
-    // ordinary typing too would drown it, so only sequences are kept.
-    if (debugLogging && command.hex.startsWith("1b")) {
-      console.error(`tweb: input ${command.hex}`);
-    }
-    input.raw = Buffer.concat([input.raw, Buffer.from(command.hex, "hex")]);
-    consumeRawInput();
+    feedPaneInput(command.hex);
   }
+}
+
+// Bytes from a keyboard at this pane: its own terminal, or a person watching with control.
+function feedPaneInput(hex) {
+  reconcileDestroyedTabs();
+  inputTrace.mark("in", { hex });
+  markInteractionActivity();
+  if (isKeyboardInput(hex)) boostKeyEcho();
+  const input = inputState();
+  if (input.flushTimer) {
+    clearTimeout(input.flushTimer);
+    input.flushTimer = null;
+  }
+  // The escape sequence's raw bytes. Being pre-decoding, it separates "the
+  // terminal never sent it" from "it arrived but was not understood" — this log
+  // is how tmux re-encoding ESC[5020~ into ESC[91;3u5020~ was found. Logging
+  // ordinary typing too would drown it, so only sequences are kept.
+  if (debugLogging && hex.startsWith("1b")) {
+    console.error(`tweb: input ${hex}`);
+  }
+  input.raw = Buffer.concat([input.raw, Buffer.from(hex, "hex")]);
+  consumeRawInput();
 }
 process.stdin.resume();
 

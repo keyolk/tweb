@@ -97,6 +97,8 @@ const GEOMETRY_FREE_METHODS = new Set([
   "watch",
   "watch-control",
   "watch-input",
+  "watch-view",
+  "watch-refresh",
   // `diag` reports the collapsed size as a fact about the pane. Restoring the surface to
   // answer it would make the one command that exists to describe engine state the one
   // command that changes it.

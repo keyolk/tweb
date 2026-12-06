@@ -11,10 +11,11 @@
 //
 // Pure, so the pacing and sizing rules are testable without Electron.
 
-// Frames are a view, not the agent's working surface, so the rate is capped low. The link a watch
-// crosses (a warren gateway) carries ~6MB/s, and a 1280-wide page PNG is 200-700KB.
-const DEFAULT_FPS = 4;
-const MAX_FPS = 15;
+// The rate caps whole frames. A patch (see PATCH_MAX_AREA) goes as soon as it is painted: it is
+// a few KB, and it is what a key's echo is, so pacing it would put the rate back into the latency.
+// A whole frame is 200KB-2MB of PNG and seconds of encode at this rate's top, so it is paced.
+const DEFAULT_FPS = 10;
+const MAX_FPS = 30;
 // A watch connection whose socket has this much unsent data skips frames until it drains. The
 // newest frame is kept, so a slow link shows the page late, never a backlog of old ones.
 const BACKLOG_BYTES = 2 * 1024 * 1024;
@@ -94,6 +95,96 @@ function paintMatchesSurface(imageSize, contentSize) {
   return Math.abs(width / height - want) / want <= 0.02;
 }
 
+// A watcher's screen, as the viewer reports it: the cells it has for the page and their pixels.
+// Anything else (a missing field, a negative or absurd size) is no screen, and the pane keeps its own.
+function watchView(view) {
+  const cols = Number(view?.cols);
+  const rows = Number(view?.rows);
+  const width = Number(view?.width);
+  const height = Number(view?.height);
+  const cells = (n) => Number.isInteger(n) && n >= 1 && n <= 2000;
+  const pixels = (n) => Number.isFinite(n) && n >= 1 && n <= 50_000;
+  if (!cells(cols) || !cells(rows) || !pixels(width) || !pixels(height)) return null;
+  return { cols, rows, width, height };
+}
+
+// The viewport a pane takes while a person watches it: the screen of the watcher holding control,
+// else of whoever attached or resized last. A person who attached on purpose is the one looking,
+// so the page is laid out for their screen rather than shrunk from the agent pane's shape.
+//
+// The page is laid out at the watcher's own pixels whenever its cells are no wider than the pane's
+// (`cellPixels`): the frame is then exactly what the viewer draws, with no resize here and with
+// dirty rectangles that map 1:1 onto the viewer's image, so patches work. A Retina laptop pane is
+// that case (about 10 device pixels a cell against the workspace pane's 16): the page reads as it
+// does in the person's own tweb pane. Wider cells than the pane's (a scale-1 engine watched from a
+// high-DPI screen) would lay the page out at twice the CSS width and read as 50%, so those keep the
+// pane's cell width, and only the height follows the watcher's aspect.
+function personViewport(watchers, controlToken, cellPixels) {
+  let chosen = null;
+  for (const watcher of watchers || []) {
+    if (!watcher?.view) continue;
+    if (controlToken && watcher.token === controlToken) {
+      chosen = watcher;
+      break;
+    }
+    if (!chosen || (watcher.viewAt || 0) > (chosen.viewAt || 0)) chosen = watcher;
+  }
+  if (!chosen) return null;
+  const { cols, rows, width, height } = chosen.view;
+  if (width / cols <= cellPixels) return { cols, rows, width, height };
+  const pixelWidth = Math.max(2, Math.round(cols * cellPixels));
+  return { cols, rows, width: pixelWidth, height: Math.max(2, Math.round(pixelWidth * height / width)) };
+}
+
+// Patches: a watcher whose viewer can edit its image in place (`patches: true`) is sent only the
+// part of the page that changed, cut from the paint's dirty rectangle. A whole frame is a PNG of
+// every pixel, and its encode is the slow step of a watch: 400ms p50 for 2560x1312 on a loaded
+// workspace (#325), so a key's echo waited on it. A caret or a hint label is a few KB.
+//
+// Damage larger than this share of the frame goes as a whole frame: the encode saved is small,
+// and the viewer replaces its image rather than editing most of it.
+const PATCH_MAX_AREA = 0.4;
+const FULL_DAMAGE = "full";
+
+function rectOf(dirty) {
+  const x = Math.floor(Number(dirty?.x));
+  const y = Math.floor(Number(dirty?.y));
+  const width = Math.ceil(Number(dirty?.width));
+  const height = Math.ceil(Number(dirty?.height));
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+  return { x, y, width, height };
+}
+
+/// The damage still to send after another paint's dirty rectangle: their bounding box, or
+/// FULL_DAMAGE when either is unknown. A paint with no dirty rectangle may have changed anything.
+function addDamage(damage, dirty) {
+  if (damage === FULL_DAMAGE) return FULL_DAMAGE;
+  const next = rectOf(dirty);
+  if (!next) return FULL_DAMAGE;
+  if (!damage) return next;
+  const left = Math.min(damage.x, next.x);
+  const top = Math.min(damage.y, next.y);
+  const right = Math.max(damage.x + damage.width, next.x + next.width);
+  const bottom = Math.max(damage.y + damage.height, next.y + next.height);
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+/// The rectangle to send as a patch, clipped to the frame, or null for a whole frame. `base` is the
+/// size of the image the viewer holds; a patch only edits an image of the frame's own size.
+function patchRect(damage, frameSize, base) {
+  if (!damage || damage === FULL_DAMAGE || !base) return null;
+  const { width, height } = frameSize || {};
+  if (!(width > 0 && height > 0) || base.width !== width || base.height !== height) return null;
+  const left = Math.max(0, damage.x);
+  const top = Math.max(0, damage.y);
+  const right = Math.min(width, damage.x + damage.width);
+  const bottom = Math.min(height, damage.y + damage.height);
+  if (right <= left || bottom <= top) return null;
+  const rect = { x: left, y: top, width: right - left, height: bottom - top };
+  if (rect.width * rect.height > PATCH_MAX_AREA * width * height) return null;
+  return rect;
+}
+
 module.exports = {
   DEFAULT_FPS,
   MAX_FPS,
@@ -108,4 +199,10 @@ module.exports = {
   windowPoint,
   refusesAgentInput,
   paintMatchesSurface,
+  watchView,
+  personViewport,
+  PATCH_MAX_AREA,
+  FULL_DAMAGE,
+  addDamage,
+  patchRect,
 };

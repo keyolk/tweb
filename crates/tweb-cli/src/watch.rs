@@ -1,7 +1,7 @@
 //! `tweb watch` — look at the page an agent drives in a tweb pane somewhere else, and take the
 //! input when a person has to (a sign-in, a confirmation).
 //!
-//! The watched pane may be on a warren workspace that nobody is attached to. Its own terminal
+//! The watched pane may be on a machine that nobody is attached to. Its own terminal
 //! output is escape sequences placed for its own tty, behind however many tmux servers sit
 //! between it and a screen, so this does not relay that. It asks the pane's engine for the page
 //! instead — PNG frames of the active tab, over the pane's agent socket (`watch`, electron
@@ -14,9 +14,9 @@
 //! tweb watch (here)  ──stdin/stdout──  tweb __watch-relay (there)  ──agent socket──  engine
 //! ```
 //!
-//! The relay copies lines both ways and exits when this side stops sending its heartbeat. A warren
-//! gateway does not end a command when the laptop leaves, so EOF alone would leave a relay holding
-//! the pane's surface open forever.
+//! The relay copies lines both ways and exits when this side stops sending its heartbeat. A
+//! transport can leave a remote command running after the client disconnects, so EOF alone would
+//! leave a relay holding the pane's surface open forever.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::io::AsRawFd;
@@ -36,6 +36,9 @@ const HEARTBEAT: Duration = Duration::from_secs(10);
 const RELAY_SILENCE: Duration = Duration::from_secs(30);
 /// The bytes of base64 in one Kitty escape; more go as `m=1` continuations.
 const CHUNK: usize = 4096;
+/// How often the viewer asks tmux where the pane is and who shows it: one chained tmux call
+/// (`visibility::probe_args`), so a window switch clears the image within this.
+const PLACE_CHECK: Duration = Duration::from_millis(300);
 /// Ctrl-] gives the input back to the agent, as it leaves telnet: a key no page binds.
 const RELEASE_KEY: u8 = 0x1d;
 
@@ -52,9 +55,8 @@ pub fn relay(pane: Option<&str>) -> Result<()> {
     // Pane -> viewer. The pane closing the socket ends the relay.
     let mut from_pane = stream;
     std::thread::spawn(move || {
-        let mut stdout = std::io::stdout().lock();
         // ok: a closed stdout means the viewer is gone, which the exit below handles either way.
-        let _ = std::io::copy(&mut from_pane, &mut stdout);
+        let _ = pump(&mut from_pane, &mut std::io::stdout().lock());
         std::process::exit(0);
     });
 
@@ -83,6 +85,24 @@ pub fn relay(pane: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Copies what arrives on to `to` as it arrives. Not `std::io::copy`: on Linux it splices a socket
+/// into a pipe, and on a warren workspace that held a frame in the relay until the next input line
+/// went the other way, 0.4 to 1.9 seconds after the engine sent it (a reader on the socket itself
+/// had it within 2ms).
+fn pump(from: &mut impl Read, to: &mut impl Write) -> std::io::Result<()> {
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        let count = match from.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        to.write_all(&buffer[..count])?;
+        to.flush()?;
+    }
+}
+
 fn is_heartbeat(line: &str) -> bool {
     serde_json::from_str::<Value>(line)
         .ok()
@@ -101,9 +121,9 @@ fn now_ms() -> u64 {
 /// Where the watched pane is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// A warren workspace, reached with `warren ssh`.
-    Workspace(String),
-    /// Any command that runs a program on the pane's machine, e.g. `ssh devbox`.
+    /// An SSH destination, including aliases defined in SSH config.
+    Ssh(String),
+    /// A command prefix that accepts one shell command and connects its stdin/stdout.
     Via(String),
     /// This machine.
     Local,
@@ -112,18 +132,20 @@ pub enum Target {
 impl Target {
     fn describe(&self) -> String {
         match self {
-            Self::Workspace(name) => name.clone(),
+            Self::Ssh(host) => host.clone(),
             Self::Via(command) => command.clone(),
             Self::Local => "this machine".to_string(),
         }
     }
 }
 
-/// The relay command line for a target, as `sh -c` text for the remote cases.
+/// The relay command line for a target.
 fn relay_command(target: &Target, pane: Option<&str>) -> Result<Command> {
-    let pane_arg = pane
-        .map(|pane| format!(" --pane {}", shell_quote(pane)))
-        .unwrap_or_default();
+    let mut remote = "tweb __watch-relay".to_string();
+    if let Some(pane) = pane {
+        remote.push_str(" --pane ");
+        remote.push_str(&shell_quote(pane));
+    }
     Ok(match target {
         Target::Local => {
             let mut command = Command::new(std::env::current_exe()?);
@@ -133,23 +155,20 @@ fn relay_command(target: &Target, pane: Option<&str>) -> Result<Command> {
             }
             command
         }
-        // `--no-companions`: the viewer is usually run in tmux, where a `warren ssh` command
-        // would start the companions too and contend with the person's own login for their lock.
-        //
-        // The remote command goes as one string. `warren ssh` joins everything after `--` with
-        // spaces and hands it to the workspace's `bash -lc`, so the remote shell parses it once:
-        // `warren ssh ws -- printf '[%s]' "a b"` prints `[a][b]`. A nested `sh -lc "<cmd>"`
-        // therefore ran only `tweb` with the rest as positional parameters.
-        Target::Workspace(name) => {
-            let mut command = Command::new("warren");
-            command.args(["ssh", "--no-companions", name, "--"]);
-            command.arg(format!("tweb __watch-relay{pane_arg}"));
+        Target::Ssh(host) => {
+            let mut command = Command::new("ssh");
+            command.args(["-T", "--", host, &remote]);
             command
         }
         Target::Via(via) => {
+            if via.trim().is_empty() {
+                bail!("--via needs a command prefix");
+            }
             let mut command = Command::new("sh");
-            command.arg("-c");
-            command.arg(format!("{via} tweb __watch-relay{pane_arg}"));
+            // The local shell parses the user-specified prefix. Only the receiver parses the
+            // remote command, so a pane target with spaces or quotes survives both hops.
+            // Replace the shell so viewer teardown reaches the transport process.
+            command.args(["-c", &format!("exec {via} \"$1\""), "tweb-watch", &remote]);
             command
         }
     })
@@ -205,6 +224,26 @@ fn kitty_image(id: u32, png_base64: &str, place: Placement) -> Vec<String> {
     commands
 }
 
+/// A patch drawn into image `id` where it changed: a frame edit (`a=f`) of the root frame (`r=1`)
+/// at pixel `x`,`y`, overwriting (`X=1`) rather than blending. The placement is untouched, so it
+/// needs no cursor, and the image on screen shows the change without being sent again.
+fn kitty_patch(id: u32, png_base64: &str, x: u64, y: u64) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut offset = 0;
+    while offset < png_base64.len() || commands.is_empty() {
+        let end = (offset + CHUNK).min(png_base64.len());
+        let more = u8::from(end < png_base64.len());
+        let chunk = &png_base64[offset..end];
+        commands.push(if offset == 0 {
+            format!("\x1b_Ga=f,f=100,t=d,i={id},r=1,x={x},y={y},X=1,q=2,m={more};{chunk}\x1b\\")
+        } else {
+            format!("\x1b_Gm={more};{chunk}\x1b\\")
+        });
+        offset = end;
+    }
+    commands
+}
+
 /// What the person's keys and mouse mean while they hold control.
 #[derive(Debug, Clone, PartialEq)]
 enum Input {
@@ -213,6 +252,40 @@ enum Input {
     Click { col: u16, row: u16 },
     Wheel { col: u16, row: u16, down: bool },
     Release,
+    /// Keys as the terminal sent them, for the watched pane's own key decoder.
+    Raw(Vec<u8>),
+}
+
+/// Terminal input bytes while holding control, for an engine that takes raw keys: everything
+/// but the mouse and `^]` goes as it came, so the watched pane decodes `f`, `v`, the palette and
+/// every other pane key exactly as from its own keyboard. Mouse reports stay ours to translate:
+/// they are cells of this pane, which mean nothing in the watched one.
+fn control_input(bytes: &[u8]) -> Vec<Input> {
+    let mut out = Vec::new();
+    let mut raw = Vec::new();
+    let flush = |raw: &mut Vec<u8>, out: &mut Vec<Input>| {
+        if !raw.is_empty() {
+            out.push(Input::Raw(std::mem::take(raw)));
+        }
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == RELEASE_KEY {
+            flush(&mut raw, &mut out);
+            out.push(Input::Release);
+            i += 1;
+        } else if bytes[i..].starts_with(b"\x1b[<") {
+            flush(&mut raw, &mut out);
+            let (input, used) = parse_sgr_mouse(&bytes[i..]);
+            out.extend(input);
+            i += used;
+        } else {
+            raw.push(bytes[i]);
+            i += 1;
+        }
+    }
+    flush(&mut raw, &mut out);
+    out
 }
 
 /// Terminal input bytes, as page input. Unknown sequences are dropped rather than typed.
@@ -365,6 +438,7 @@ enum Pending {
     Watch,
     Control,
     Input,
+    Refresh,
 }
 
 enum Event {
@@ -385,6 +459,61 @@ struct Viewer {
     where_: String,
     note: Option<(String, Instant)>,
     frames: u64,
+    /// This pane's top-left cell on the terminal, under tmux. A passthrough reaches the terminal
+    /// with the cursor wherever tmux last left it (often another pane's prompt), so every image
+    /// command moves there first, as the engine's frames do.
+    origin: Option<(u32, u32)>,
+    /// The client ttys that showed this pane at the last probe. tmux stops drawing a pane that is
+    /// no longer on screen but leaves a terminal image where it was, so it is deleted on each.
+    shown_on: Vec<String>,
+    /// The newest frame, drawn again when the pane comes back.
+    last_frame: Option<Value>,
+    /// tmux says no client shows this pane: frames are kept, not drawn.
+    hidden: bool,
+    /// Which of `ids()` the next frame does NOT use: the one on screen.
+    back: bool,
+    /// A digest of the PNG on screen.
+    drawn: Option<u64>,
+    /// Keys go raw to the watched pane's decoder; false once an older engine refused that.
+    raw_keys: bool,
+    /// The engine sends patches (it answered `patches: true`) and takes `watch-refresh`.
+    patches: bool,
+    /// The size of the whole frame on screen, the image patches edit.
+    frame_size: Option<(u64, u64)>,
+    /// The screen has moved on from `last_frame` (patches drawn or dropped since), so redrawing
+    /// that frame alone would show an old page: the engine is asked for a whole one.
+    stale: bool,
+    /// A `watch-refresh` is out and its whole frame not yet here.
+    refreshing: bool,
+    /// `TWEB_WATCH_TRACE`: keys read, lines received and draws, each with its time in ms.
+    trace: Option<std::fs::File>,
+}
+
+fn open_trace() -> Option<std::fs::File> {
+    let path = std::env::var_os("TWEB_WATCH_TRACE")?;
+    std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
+fn trace_line(file: &mut Option<std::fs::File>, text: std::fmt::Arguments) {
+    if let Some(file) = file {
+        // ok: the trace is for measuring; a full disk must not end the watch.
+        let _ = writeln!(file, "{} {text}", now_ms());
+    }
+}
+
+/// An image command for the terminal from the pane at `origin`, `col` cells in on its first row:
+/// the cursor saved, moved there, and restored, all inside the passthrough so they act on the
+/// terminal rather than on the pane.
+fn anchored(sequence: &str, origin: Option<(u32, u32)>, col: u16, in_tmux: bool) -> String {
+    let body = match origin {
+        Some((left, top)) if in_tmux => format!(
+            "\x1b7\x1b[{};{}H{sequence}\x1b8",
+            top + 1,
+            left + u32::from(col) + 1
+        ),
+        _ => sequence.to_string(),
+    };
+    tweb_pane::outer_tmux::passthrough(&body, in_tmux, None)
 }
 
 impl Viewer {
@@ -404,6 +533,16 @@ impl Viewer {
         Ok(())
     }
 
+    /// The two image ids this viewer draws with, in turn.
+    fn ids(&self) -> [u32; 2] {
+        [self.image_id, self.image_id ^ 0x0100_0000]
+    }
+
+    /// Deletes for both ids, for a pane leaving a client or the viewer ending.
+    fn delete_all(&self) -> String {
+        self.ids().iter().map(|id| kitty_delete(*id)).collect()
+    }
+
     fn out(&self, sequence: &str) -> String {
         tweb_pane::outer_tmux::passthrough(sequence, self.in_tmux, None)
     }
@@ -416,21 +555,48 @@ impl Viewer {
         ) else {
             return Ok(());
         };
+        if self.hidden {
+            return Ok(());
+        }
         let place = placement(
             (width as u32, height as u32),
             (grid.0, grid.1),
             (grid.2, grid.3),
         );
+        // The engine sends a frame per paint, and a page that repaints without changing (a caret,
+        // a hover, a timer) sent the same 1.5MB PNG ten times a second. The terminal is not asked
+        // to replace an image with itself.
+        let digest = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            png.hash(&mut hasher);
+            hasher.finish()
+        };
+        if self.place == Some(place) && self.drawn == Some(digest) {
+            return Ok(());
+        }
+        self.drawn = Some(digest);
         let mut buffer = String::new();
         if self.place.is_some_and(|old| old != place) {
             // A smaller placement would leave the old one's edges on screen.
             buffer.push_str("\x1b[H\x1b[J");
         }
         buffer.push_str(&format!("\x1b[1;{}H", place.col + 1));
-        for command in kitty_image(self.image_id, png, place) {
-            buffer.push_str(&self.out(&command));
+        // Every chunk is anchored: a terminal may place the image at the cursor of the first chunk
+        // or of the last, and tmux can move the cursor between two passthroughs.
+        // Two ids in turn: the new frame goes in under the id not on screen, and the one on screen
+        // is deleted only after it. Re-sending the same id blanks the page in a terminal that drops
+        // the old image at the first chunk, for as long as the whole PNG takes to cross tmux.
+        let (next, shown) = (self.ids()[usize::from(!self.back)], self.ids()[usize::from(self.back)]);
+        for command in kitty_image(next, png, place) {
+            buffer.push_str(&anchored(&command, self.origin, place.col, self.in_tmux));
         }
+        if self.place.is_some() {
+            buffer.push_str(&self.out(&kitty_delete(shown)));
+        }
+        self.back = !self.back;
         self.place = Some(place);
+        self.frame_size = Some((width, height));
         self.frames += 1;
         if let Some(title) = frame.get("title").and_then(Value::as_str) {
             self.title = title.to_string();
@@ -441,9 +607,53 @@ impl Viewer {
         self.draw_status(grid)
     }
 
+    /// Draws a patch into the image on screen. One that cannot be (nothing drawn yet, an image of
+    /// another size, the pane off screen) leaves the screen behind the page, and a whole frame is
+    /// asked for.
+    fn draw_patch(&mut self, patch: &Value) -> Result<()> {
+        let (Some(png), Some(x), Some(y), Some(width), Some(height)) = (
+            patch.get("png").and_then(Value::as_str),
+            patch.get("x").and_then(Value::as_u64),
+            patch.get("y").and_then(Value::as_u64),
+            patch.get("frameWidth").and_then(Value::as_u64),
+            patch.get("frameHeight").and_then(Value::as_u64),
+        ) else {
+            return Ok(());
+        };
+        self.stale = true;
+        // A later whole frame equal to the one before this patch is a change to draw again.
+        self.drawn = None;
+        if self.hidden {
+            return Ok(());
+        }
+        if self.place.is_none() || self.frame_size != Some((width, height)) {
+            return self.request_refresh();
+        }
+        let shown = self.ids()[usize::from(self.back)];
+        let buffer: String = kitty_patch(shown, png, x, y)
+            .iter()
+            .map(|command| self.out(command))
+            .collect();
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(buffer.as_bytes())?;
+        stdout.flush()?;
+        Ok(())
+    }
+
+    fn request_refresh(&mut self) -> Result<()> {
+        if !self.patches || self.refreshing {
+            return Ok(());
+        }
+        let Some(token) = self.token.clone() else {
+            return Ok(());
+        };
+        self.refreshing = true;
+        self.send("watch-refresh", json!({ "token": token }), Pending::Refresh)
+    }
+
     fn draw_status(&self, grid: (u16, u16, u16, u16)) -> Result<()> {
         let mode = if self.control {
-            "CONTROL · keys and clicks go to the page · Ctrl-] gives it back"
+            "CONTROL · keys go to the pane (f, v, palette), clicks to the page · Ctrl-] gives it back"
         } else {
             "view only · c take control · q quit"
         };
@@ -471,17 +681,67 @@ impl Viewer {
         Ok(())
     }
 
+    /// Asks tmux which clients show this pane, deletes the image on each one that stopped, and
+    /// says whether the pane just came back. Outside tmux, or when tmux cannot place the pane,
+    /// nothing changes.
+    fn track_visibility(&mut self) -> bool {
+        if !self.in_tmux {
+            return false;
+        }
+        let Some(pane) = std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let Some(ttys) = tweb_pane::visibility::run_probe(&pane)
+            .and_then(|probe| tweb_pane::visibility::visible_ttys(&probe))
+        else {
+            return false;
+        };
+        for tty in self.shown_on.iter().filter(|tty| !ttys.contains(tty)) {
+            if let Err(error) = delete_on_tty(tty, &self.delete_all()) {
+                // A client that detached took its screen, and the image, with it.
+                self.note = Some((format!("could not clear {tty}: {error}"), Instant::now()));
+            }
+        }
+        let was_hidden = self.hidden;
+        self.hidden = ttys.is_empty();
+        self.shown_on = ttys;
+        was_hidden && !self.hidden
+    }
+
     fn set_note(&mut self, text: impl Into<String>) {
         self.note = Some((text.into(), Instant::now()));
     }
 }
 
-fn grid() -> (u16, u16, u16, u16) {
+/// The screen this viewer has for the page, for the engine to lay the page out for: the cells above
+/// the status row and their pixels. A person who attached is the one looking, so the page takes
+/// this shape instead of being shrunk from the agent pane's.
+fn view(size: (u16, u16, u16, u16)) -> Value {
+    let rows = size.1.saturating_sub(1).max(1);
+    let height = u32::from(size.3) * u32::from(rows) / u32::from(size.1.max(1));
+    json!({ "cols": size.0, "rows": rows, "width": size.2, "height": height })
+}
+
+/// The pane's cells and pixels, and under tmux its top-left cell on the terminal.
+fn grid() -> ((u16, u16, u16, u16), Option<(u32, u32)>) {
     let geometry = tweb_pane::terminal::window_geometry();
-    geometry.map_or((80, 24, 640, 384), |geometry| {
+    geometry.map_or(((80, 24, 640, 384), None), |geometry| {
         let size = geometry.size;
-        (size.cols, size.rows, size.width, size.height)
+        (
+            (size.cols, size.rows, size.width, size.height),
+            geometry.origin,
+        )
     })
+}
+
+/// A Kitty delete written straight to a client tty, past tmux, which no longer forwards anything
+/// from a pane that client stopped showing.
+fn delete_on_tty(tty: &str, delete: &str) -> std::io::Result<()> {
+    tweb_pane::pane_writer::open_tty(tty)?.write_all(delete.as_bytes())
+}
+
+fn kitty_delete(id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")
 }
 
 /// `tweb watch`.
@@ -496,10 +756,15 @@ pub fn watch(target: Target, pane: Option<&str>, fps: u32) -> Result<()> {
     let stdout = child.stdout.take().context("relay stdout")?;
     let mut stderr = child.stderr.take().context("relay stderr")?;
     let (events, inbox) = mpsc::channel();
+    let mut reader_trace = open_trace();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if let Some(event) = value.get("event").and_then(Value::as_str) {
+                    let ms = value.get("ms").map(Value::to_string).unwrap_or_default();
+                    trace_line(&mut reader_trace, format_args!("recv {event} {} {ms}", line.len()));
+                }
                 if events.send(Event::Line(value)).is_err() {
                     return;
                 }
@@ -517,14 +782,30 @@ pub fn watch(target: Target, pane: Option<&str>, fps: u32) -> Result<()> {
         token: None,
         control: false,
         in_tmux,
-        image_id: 0x7a00_0000 | (std::process::id() & 0x00ff_ffff),
+        // Above every id a pane allocates (`tweb_pane::image_id`, up to 0x7FFF_FFFF), so a viewer
+        // never replaces or deletes the page of a tweb pane in the same terminal.
+        image_id: 0x8000_0000 | (std::process::id() & 0x00ff_ffff),
         place: None,
         title: String::new(),
         where_: target.describe(),
         note: None,
         frames: 0,
+        origin: None,
+        shown_on: Vec::new(),
+        last_frame: None,
+        hidden: false,
+        back: false,
+        drawn: None,
+        raw_keys: true,
+        patches: false,
+        frame_size: None,
+        stale: false,
+        refreshing: false,
+        trace: open_trace(),
     };
-    let mut size = grid();
+    let (mut size, origin) = grid();
+    viewer.origin = origin;
+    viewer.track_visibility();
     // The pixels this pane has for the page, so the engine sends no more than can be shown.
     let max = |size: (u16, u16, u16, u16)| {
         let rows = size.1.saturating_sub(1).max(1);
@@ -534,7 +815,10 @@ pub fn watch(target: Target, pane: Option<&str>, fps: u32) -> Result<()> {
     let (max_width, max_height) = max(size);
     viewer.send(
         "watch",
-        json!({ "maxWidth": max_width, "maxHeight": max_height, "fps": fps }),
+        json!({
+            "maxWidth": max_width, "maxHeight": max_height, "fps": fps, "view": view(size),
+            "patches": true,
+        }),
         Pending::Watch,
     )?;
 
@@ -550,7 +834,7 @@ pub fn watch(target: Target, pane: Option<&str>, fps: u32) -> Result<()> {
 
     // Teardown in reverse, whatever ended the loop.
     let mut stdout = std::io::stdout().lock();
-    let delete = format!("\x1b_Ga=d,d=I,i={},q=2\x1b\\", viewer.image_id);
+    let delete = viewer.delete_all();
     write!(
         stdout,
         "{}\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l",
@@ -558,6 +842,12 @@ pub fn watch(target: Target, pane: Option<&str>, fps: u32) -> Result<()> {
     )?;
     stdout.flush()?;
     drop(stdout);
+    // The pane's delete reaches only clients still showing it, and only if tmux forwards it
+    // before the pane goes; each client the image was placed on gets one directly as well.
+    for tty in &viewer.shown_on {
+        // ok: a client that detached took its screen, and the image, with it.
+        let _ = delete_on_tty(tty, &delete);
+    }
     drop(raw);
     // ok: killing a relay that already exited fails harmlessly.
     let _ = child.kill();
@@ -589,39 +879,80 @@ fn run(
     let fd = std::io::stdin().as_raw_fd();
     let mut buffer = [0u8; 4096];
     loop {
-        // Newest frame only: frames that queued behind a slow terminal are skipped.
+        // Newest frame only: frames that queued behind a slow terminal are skipped, and so are the
+        // patches to them. Patches after the newest frame are drawn over it in order.
         let mut frame = None;
+        let mut patches = Vec::new();
         loop {
             match inbox.try_recv() {
-                Ok(Event::Line(value)) => {
-                    if value.get("event").and_then(Value::as_str) == Some("frame") {
+                Ok(Event::Line(value)) => match value.get("event").and_then(Value::as_str) {
+                    Some("frame") => {
                         frame = Some(value);
-                    } else {
-                        handle_line(viewer, &value, *size)?;
+                        patches.clear();
                     }
-                }
+                    Some("patch") => patches.push(value),
+                    _ => handle_line(viewer, &value, *size)?,
+                },
                 Ok(Event::Closed) => bail!("the watched pane closed the link"),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => bail!("the link to the pane closed"),
             }
         }
         if let Some(frame) = frame {
+            let started = Instant::now();
             viewer.draw_frame(&frame, *size)?;
+            let took = started.elapsed().as_millis();
+            trace_line(&mut viewer.trace, format_args!("drawn frame {took}"));
+            viewer.last_frame = Some(frame);
+            viewer.stale = false;
+            viewer.refreshing = false;
+        }
+        for patch in &patches {
+            let started = Instant::now();
+            viewer.draw_patch(patch)?;
+            let took = started.elapsed().as_millis();
+            trace_line(&mut viewer.trace, format_args!("drawn patch {took}"));
         }
         if last_beat.elapsed() >= HEARTBEAT {
             viewer.heartbeat()?;
             last_beat = Instant::now();
         }
-        if last_size_check.elapsed() >= Duration::from_secs(1) {
+        if last_size_check.elapsed() >= PLACE_CHECK {
             last_size_check = Instant::now();
-            let now = grid();
+            let came_back = viewer.track_visibility();
+            let (now, origin) = grid();
             if now != *size {
+                if let Some(token) = viewer.token.clone() {
+                    let rows = now.1.saturating_sub(1).max(1);
+                    let max_height = u32::from(now.3) * u32::from(rows) / u32::from(now.1.max(1));
+                    viewer.send(
+                        "watch-view",
+                        json!({
+                            "token": token, "view": view(now),
+                            "maxWidth": now.2, "maxHeight": max_height,
+                        }),
+                        Pending::Input,
+                    )?;
+                }
+            }
+            if now != *size || origin != viewer.origin || came_back {
                 *size = now;
+                viewer.origin = origin;
                 viewer.place = None;
                 let mut stdout = std::io::stdout().lock();
                 write!(stdout, "\x1b[H\x1b[J")?;
                 stdout.flush()?;
+                drop(stdout);
                 viewer.draw_status(*size)?;
+                // A pane that moved or came back shows the page now, not at the next frame: the last
+                // whole frame at once, and the page as it is now once the engine sends it.
+                if let Some(frame) = viewer.last_frame.take() {
+                    viewer.draw_frame(&frame, *size)?;
+                    viewer.last_frame = Some(frame);
+                }
+                if viewer.stale {
+                    viewer.request_refresh()?;
+                }
             }
         }
 
@@ -631,7 +962,9 @@ fn run(
             revents: 0,
         };
         // SAFETY: one valid pollfd for the duration of the call.
-        let ready = unsafe { libc::poll(&mut poll, 1, 40) };
+        // Short: the link's lines are read on another thread and drawn only from here, so this
+        // wait is added to every frame and patch. A key's echo is a patch.
+        let ready = unsafe { libc::poll(&mut poll, 1, 8) };
         if ready <= 0 || poll.revents & libc::POLLIN == 0 {
             continue;
         }
@@ -640,6 +973,10 @@ fn run(
             return Ok(());
         }
         let bytes = &buffer[..count];
+        if viewer.trace.is_some() {
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            trace_line(&mut viewer.trace, format_args!("key {hex}"));
+        }
         if !viewer.control {
             match bytes {
                 b"q" | b"\x03" => return Ok(()),
@@ -657,10 +994,15 @@ fn run(
             continue;
         }
         let token = viewer.token.clone().unwrap_or_default();
-        for input in parse_input(bytes) {
+        let inputs = if viewer.raw_keys {
+            control_input(bytes)
+        } else {
+            parse_input(bytes)
+        };
+        for input in inputs {
             let params = match input {
                 // View mode starts here, not when the engine's `control` event comes back. Across a
-                // warren link that answer took over 1.5s, and a `q` typed in between went to the
+                // slow link that answer took over 1.5s, and a `q` typed in between went to the
                 // page as a letter instead of closing the viewer. Whatever followed `^]` in the same
                 // read was typed for view mode too, so none of it is sent.
                 Input::Release => {
@@ -675,6 +1017,10 @@ fn run(
                     break;
                 }
                 Input::Text(text) => json!({ "token": token, "kind": "text", "text": text }),
+                Input::Raw(raw) => {
+                    let hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+                    json!({ "token": token, "kind": "raw", "hex": hex })
+                }
                 Input::Key(key, modifiers) => {
                     json!({ "token": token, "kind": "key", "key": key, "modifiers": modifiers })
                 }
@@ -723,7 +1069,13 @@ fn handle_line(viewer: &mut Viewer, value: &Value, size: (u16, u16, u16, u16)) -
     if let Some(error) = value.get("error").and_then(Value::as_str) {
         match kind {
             Pending::Watch => bail!("{}", watch_refused(error)),
+            // An engine from before raw keys: keys go to the page as before, without pane keys.
+            Pending::Input if error.contains("unknown watch input raw") => {
+                viewer.raw_keys = false;
+                viewer.set_note("the watched tweb is older: keys go to the page only");
+            }
             Pending::Control | Pending::Input => viewer.set_note(error.to_string()),
+            Pending::Refresh => viewer.refreshing = false,
         }
         return viewer.draw_status(size);
     }
@@ -736,6 +1088,7 @@ fn handle_line(viewer: &mut Viewer, value: &Value, size: (u16, u16, u16, u16)) -
         if let Some(title) = result.get("title").and_then(Value::as_str) {
             viewer.title = title.to_string();
         }
+        viewer.patches = result.get("patches").and_then(Value::as_bool) == Some(true);
         let pane = result.get("pane").and_then(Value::as_str).unwrap_or("?");
         viewer.where_ = format!("{pane} on {}", viewer.where_);
         viewer.set_note("watching");
@@ -848,6 +1201,58 @@ mod tests {
     }
 
     #[test]
+    fn control_keys_go_raw_but_the_mouse_and_release_stay_here() {
+        assert_eq!(control_input(b"f"), vec![Input::Raw(b"f".to_vec())]);
+        // A click is this pane's cell; it is translated, not forwarded.
+        assert_eq!(
+            control_input(b"v\x1b[<0;5;3Mx"),
+            vec![
+                Input::Raw(b"v".to_vec()),
+                Input::Click { col: 4, row: 2 },
+                Input::Raw(b"x".to_vec()),
+            ]
+        );
+        // ^] gives the input back; what follows in the same read was typed for view mode.
+        assert_eq!(
+            control_input(b"\x1b[A\x1dq"),
+            vec![Input::Raw(b"\x1b[A".to_vec()), Input::Release, Input::Raw(b"q".to_vec())]
+        );
+        // A button release reports nothing.
+        assert_eq!(control_input(b"\x1b[<0;5;3m"), vec![]);
+    }
+
+    #[test]
+    fn a_patch_edits_the_image_on_screen_in_place_and_chunks_like_a_frame() {
+        let payload = "A".repeat(CHUNK + 10);
+        let commands = kitty_patch(7, &payload, 120, 48);
+        assert_eq!(commands.len(), 2);
+        assert!(commands[0].starts_with("\x1b_Ga=f,f=100,t=d,i=7,r=1,x=120,y=48,X=1,q=2,m=1;"));
+        // No placement keys: the image stays where it is.
+        assert!(!commands[0].contains("c=") && !commands[0].contains("p="));
+        assert!(commands[1].starts_with("\x1b_Gm=0;"));
+    }
+
+    #[test]
+    fn an_image_command_under_tmux_moves_to_the_pane_first() {
+        // Pane at column 183, row 0 of the terminal; the page starts 4 cells in. The move, the
+        // command and the restore all travel inside the one passthrough, ESCs doubled.
+        assert_eq!(
+            anchored("\x1b_Gm=0;\x1b\\", Some((183, 0)), 4, true),
+            "\x1bPtmux;\x1b\x1b7\x1b\x1b[1;188H\x1b\x1b_Gm=0;\x1b\x1b\\\x1b\x1b8\x1b\\"
+        );
+        // Without tmux the cursor is already in the pane, so nothing is added.
+        assert_eq!(
+            anchored("\x1b_Gm=0;\x1b\\", Some((183, 0)), 4, false),
+            "\x1b_Gm=0;\x1b\\"
+        );
+        // A pane tmux could not place is drawn unanchored rather than not at all.
+        assert_eq!(
+            anchored("\x1b_Gm=0;\x1b\\", None, 4, true),
+            "\x1bPtmux;\x1b\x1b_Gm=0;\x1b\x1b\\\x1b\\"
+        );
+    }
+
+    #[test]
     fn a_cell_maps_to_the_fraction_of_the_frame_under_it() {
         let place = Placement {
             col: 10,
@@ -862,6 +1267,14 @@ mod tests {
     }
 
     #[test]
+    fn the_relay_passes_on_each_read_whole_and_flushed() {
+        let mut from: &[u8] = b"{\"event\":\"patch\"}\n{\"event\":";
+        let mut to = Vec::new();
+        pump(&mut from, &mut to).unwrap();
+        assert_eq!(to, b"{\"event\":\"patch\"}\n{\"event\":");
+    }
+
+    #[test]
     fn heartbeats_stay_in_the_relay() {
         assert!(is_heartbeat(r#"{"method":"ping"}"#));
         assert!(!is_heartbeat(
@@ -871,22 +1284,26 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_is_reached_through_warren_without_its_companions() {
-        let command = relay_command(&Target::Workspace("default".into()), Some("%3")).unwrap();
-        let args: Vec<String> = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(command.get_program(), "warren");
+    fn ssh_runs_one_remote_command_without_allocating_a_tty() {
+        let command = relay_command(&Target::Ssh("user@host".into()), Some("%3")).unwrap();
+        assert_eq!(command.get_program(), "ssh");
         assert_eq!(
-            args,
-            [
-                "ssh",
-                "--no-companions",
-                "default",
-                "--",
-                "tweb __watch-relay --pane '%3'"
-            ]
+            command.get_args().collect::<Vec<_>>(),
+            ["-T", "--", "user@host", "tweb __watch-relay --pane '%3'"]
+        );
+    }
+
+    #[test]
+    fn custom_transport_gets_one_shell_command_with_the_pane_preserved() {
+        let pane = "a pane's name";
+        let output = relay_command(&Target::Via("printf '%s\\n'".into()), Some(pane))
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("tweb __watch-relay --pane {}\n", shell_quote(pane))
         );
     }
 
