@@ -168,6 +168,24 @@ fn warren_via(workspace: &str) -> String {
     format!("warren ssh --no-companions {} --", shell_quote(workspace))
 }
 
+fn import_receipt(stdout: &[u8]) -> Option<Value> {
+    let stdout = String::from_utf8_lossy(stdout);
+    let reply = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())?;
+    // A workspace can echo its input. Only forward counts and a numeric tmux pane ID.
+    let imported = reply.get("imported")?.as_u64()?;
+    let failed = reply.get("failed")?.as_u64()?;
+    let pane = reply
+        .get("pane")
+        .and_then(Value::as_str)
+        .and_then(|pane| pane.strip_prefix('%'))
+        .and_then(|pane| pane.parse::<u32>().ok())
+        .map(|pane| format!("%{pane}"));
+    Some(json!({ "imported": imported, "failed": failed, "pane": pane }))
+}
+
 /// `tweb __carry-push <ws> [--to-pane P]`: the engine writes the cookie line on stdin; this sends
 /// it to the workspace's `tweb __session-import` on that process's stdin, and prints its answer.
 ///
@@ -195,34 +213,21 @@ pub fn push(workspace: &str, to_pane: Option<&str>) -> Result<()> {
         }
     }
     let output = child.wait_with_output()?;
-    let answer = String::from_utf8_lossy(&output.stdout);
-    let reply = answer
-        .lines()
-        .rev()
-        .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok());
-    match reply {
-        Some(reply) if output.status.success() => {
-            println!("{reply}");
-            Ok(())
+    if !output.status.success() {
+        if String::from_utf8_lossy(&output.stderr)
+            .contains("unrecognized subcommand '__session-import'")
+        {
+            bail!(
+                "the tweb on `{workspace}` does not know `__session-import`; update tweb \
+                 there and reopen its pane"
+            );
         }
-        _ => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let reason = stderr
-                .lines()
-                .rev()
-                .find(|line| line.contains("rror"))
-                .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
-                .unwrap_or("no answer")
-                .trim();
-            if reason.contains("unrecognized subcommand") {
-                bail!(
-                    "the tweb on `{workspace}` does not know `__session-import`; update tweb \
-                     there and reopen its pane"
-                );
-            }
-            bail!("the import on `{workspace}` failed: {reason}");
-        }
+        bail!("the import on `{workspace}` failed ({})", output.status);
     }
+    let receipt = import_receipt(&output.stdout)
+        .with_context(|| format!("the import on `{workspace}` returned no valid receipt"))?;
+    println!("{receipt}");
+    Ok(())
 }
 
 /// Where carries are recorded: time, workspace, pane, domains and counts. Never a value.
@@ -308,7 +313,7 @@ pub fn import(pane: Option<&str>) -> Result<()> {
         "count": cookies.len(),
         "imported": imported,
         "failed": failed,
-        "ok": result.is_ok(),
+        "ok": result.is_ok() && failed == 0 && imported == cookies.len() as u64,
     }));
     let value = result?;
     println!(
@@ -342,12 +347,19 @@ pub fn carry(
         json!({ "workspace": workspace, "domains": domains, "toPane": to_pane, "remote": remote }),
     )?;
     let carried = result.get("carried").and_then(Value::as_u64).unwrap_or(0);
+    let failed = result
+        .get("failed")
+        .and_then(Value::as_u64)
+        .context("the engine did not report how many imports failed")?;
     let skipped = result.get("skipped").and_then(Value::as_u64).unwrap_or(0);
     let into = result
         .get("pane")
         .and_then(Value::as_str)
         .map(|pane| format!(" (pane {pane})"))
         .unwrap_or_default();
+    if failed > 0 {
+        bail!("carried {carried} cookies to {workspace}{into}; {failed} failed");
+    }
     println!(
         "carried {carried} cookie{} for {} to {workspace}{into}{}",
         if carried == 1 { "" } else { "s" },
@@ -475,5 +487,19 @@ domains = ["x.example.com"]
             domains_of(&cookies),
             req(&[".airbusan.com", "www.airbusan.com"])
         );
+    }
+
+    #[test]
+    fn import_receipt_discards_echoed_input_and_untrusted_pane_text() {
+        let reply = br#"{"imported":2,"failed":1,"pane":"marker","cookies":[{"value":"marker"}]}"#;
+        assert_eq!(
+            import_receipt(reply),
+            Some(json!({ "imported": 2, "failed": 1, "pane": null }))
+        );
+        assert_eq!(
+            import_receipt(br#"{"imported":2,"failed":0,"pane":"%3"}"#),
+            Some(json!({ "imported": 2, "failed": 0, "pane": "%3" }))
+        );
+        assert!(import_receipt(br#"{"imported":"marker","failed":0}"#).is_none());
     }
 }

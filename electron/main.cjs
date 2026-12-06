@@ -8130,11 +8130,11 @@ async function carryCookies(params) {
       JSON.stringify({ from: os.hostname(), cookies: carry }),
       CARRY_PUSH_TIMEOUT_MS,
     );
-    audit.imported = Number(reply.imported) || 0;
-    audit.failed = Number(reply.failed) || 0;
-    audit.ok = true;
-    sendToMainTabFrame(tab, "tweb-flash", `⇄ carried ${audit.imported} cookie${audit.imported === 1 ? "" : "s"} to ${workspace}`);
-    return { ok: true, carried: audit.imported, failed: audit.failed, skipped, domains, pane: reply.pane ?? toPane };
+    const { imported, failed, ok } = carryLib.importCounts(reply, carry.length);
+    Object.assign(audit, { imported, failed, ok });
+    const refused = failed > 0 ? `; ${failed} failed` : "";
+    sendToMainTabFrame(tab, "tweb-flash", `⇄ carried ${imported} cookie${imported === 1 ? "" : "s"} to ${workspace}${refused}`);
+    return { ok, carried: imported, failed, skipped, domains, pane: reply.pane ?? toPane };
   } catch (error) {
     audit.ok = false;
     audit.error = error.message;
@@ -8171,10 +8171,8 @@ async function importCarriedCookies(params) {
     try {
       await session.cookies.set(details);
       imported += 1;
-    } catch (error) {
+    } catch {
       failed += 1;
-      // Electron's reason names the attribute it rejected, never the value.
-      if (debugLogging) console.error(`tweb: carried cookie refused: ${error.message}`);
     }
   }
   return { imported, failed, pane: tmuxPaneId() };

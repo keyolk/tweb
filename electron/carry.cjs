@@ -41,14 +41,16 @@ function hostOf(entry) {
 // Whether a cookie's domain falls under an allowed entry: `.example.com` is the domain and every
 // subdomain, `example.com` that host alone. Rust's `carry::decide` already checked the entries.
 function cookieMatches(cookieDomain, entry) {
-  const cookieHost = hostOf(cookieDomain);
+  const domain = String(cookieDomain || "").toLowerCase();
   const wanted = String(entry || "").toLowerCase();
-  if (!cookieHost || !wanted) return false;
+  if (!domain || !wanted) return false;
   if (wanted.startsWith(".")) {
+    const cookieHost = hostOf(domain);
     const base = wanted.slice(1);
     return cookieHost === base || cookieHost.endsWith(`.${base}`);
   }
-  return cookieHost === wanted;
+  // A domain cookie would authorize subdomains beyond an exact-host entry.
+  return domain === wanted;
 }
 
 // The `cookies.set` details for one carried cookie.
@@ -149,6 +151,15 @@ function refusesDuringPrompt(method, prompt) {
   return Boolean(prompt) && !PROMPT_ALLOWED_METHODS.has(method);
 }
 
+function importCounts(reply, count) {
+  const { imported, failed } = reply;
+  if (!Number.isSafeInteger(imported) || imported < 0 ||
+      !Number.isSafeInteger(failed) || failed < 0 || imported + failed !== count) {
+    throw new Error("the workspace reported invalid import counts");
+  }
+  return { imported, failed, ok: failed === 0 };
+}
+
 module.exports = {
   PRESENT_TIMEOUT_MS,
   REACHABLE_TIMEOUT_MS,
@@ -166,4 +177,5 @@ module.exports = {
   promptText,
   refusesDuringPrompt,
   importableDetails,
+  importCounts,
 };

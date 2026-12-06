@@ -10,6 +10,7 @@ test("cookies under an allowed entry are chosen; others are not", () => {
   assert.equal(carry.cookieMatches("airbusan.com", ".airbusan.com"), true);
   assert.equal(carry.cookieMatches("evilairbusan.com", ".airbusan.com"), false);
   assert.equal(carry.cookieMatches("www.example.com", "example.com"), false);
+  assert.equal(carry.cookieMatches(".example.com", "example.com"), false);
   assert.equal(carry.cookieMatches("example.com", "example.com"), true);
 });
 
@@ -81,6 +82,13 @@ test("while the bar is up only status answers an agent", () => {
   }
   assert.equal(carry.refusesDuringPrompt("status", prompt), false);
   assert.equal(carry.refusesDuringPrompt("press", null), false);
+});
+
+test("only a complete import is successful", () => {
+  assert.deepEqual(carry.importCounts({ imported: 3, failed: 0 }, 3), { imported: 3, failed: 0, ok: true });
+  assert.deepEqual(carry.importCounts({ imported: 2, failed: 1 }, 3), { imported: 2, failed: 1, ok: false });
+  assert.deepEqual(carry.importCounts({ imported: 0, failed: 3 }, 3), { imported: 0, failed: 3, ok: false });
+  assert.throws(() => carry.importCounts({ imported: 0, failed: 0 }, 3), /invalid import counts/);
 });
 
 test("the workspace keeps only the carried fields, so no cookie becomes persistent", () => {
