@@ -200,8 +200,8 @@ tweb playbook write < coupang.md  # the lesson, into the site's file
 tweb daemon status
 tweb daemon restart
 
-# Look at the page an agent drives in a pane on a warren workspace, from this pane (see "Watching a pane")
-tweb watch default --pane %3
+# Look at the page an agent drives in a pane on another machine (see "Watching a pane")
+tweb watch --ssh devbox --pane %3
 
 # Hand a site that needs real Chrome to Chrome
 tweb chrome open https://argocd.example.com/
@@ -442,20 +442,48 @@ tweb split --ssh coder:owner/workspace http://localhost:3000         # without i
 
 `tweb watch` shows the page that an agent drives in a tweb pane on another machine. The page is
 drawn in the pane where you run `tweb watch`. You attach when you need to look, and you leave
-with `q`. The agent's pane does not change.
+with `q`. While you watch, the page is laid out for your pane, and the agent can see that.
 
 ```sh
-tweb watch default --pane %3              # a pane on the warren workspace "default"
-tweb watch --via "ssh devbox" --pane %1   # any command that runs a program on that machine
-tweb watch --pane %5                      # a pane on this machine (a hidden one, for example)
+tweb watch --pane %5
+tweb watch --ssh devbox --pane %1
+tweb watch --via 'warren ssh --no-companions default --' --pane %3
 ```
+
+`--ssh` accepts a host or an alias from SSH config and runs without a TTY. For a different
+transport, `--via` accepts a shell command prefix. tweb passes the relay command as one argument.
+The transport runs that command on the destination, carries stdin and stdout unchanged, and
+sends any diagnostics to stderr. The destination must have `tweb` on its PATH.
+
+For a Warren workspace previously passed as a positional argument, use the explicit `--via`
+form above.
 
 - **Page frames, not terminal output.** The engine sends PNG frames of the active tab. Your tweb
   scales them to your pane and draws them with your terminal's rules. The remote pane's escape
   sequences never travel, so your tmux and the remote tmux do not have to agree on wrapping or
   offsets.
-- **View only, until you take the input.** `c` takes the input. Keys, text (Korean included),
-  clicks and the wheel then go to the page. `Ctrl-]` gives the input back. While you hold it, the
+- **The page takes your screen.** A person who attached is the one looking, so the remote page
+  is laid out in your pane's cells and pixels instead of being shrunk from the agent pane's shape,
+  so it reads as it does in a tweb pane of your own and frames need no resize. Only when your
+  cells are wider than the engine's (a scale-1 engine watched from a Retina screen) does the page
+  keep the engine's cell width, and the frames are scaled to your pane. With several
+  watchers, the one holding the input decides, else the one who attached or resized last. When
+  the last watcher leaves, the page goes back to the pane's own size. The agent reads this in
+  `tweb status` under `watch`: `watchers`, `input` (`agent` or `person`) and `viewport` (null
+  while the page has the pane's size).
+- **Only what changed is sent.** A paint that changed less than 40% of the page goes as a patch:
+  a PNG of the changed rectangle, which the viewer draws into the image on screen (a Kitty frame
+  edit, `a=f`). A typed character or a hint label is 1-30KB, and it goes as soon as it is painted.
+  Larger changes go as whole frames. A repaint that changed nothing is not sent, and the viewer
+  draws each whole frame under the image id that is not on screen before it deletes the old one,
+  so the page does not blank while a large frame crosses the link.
+- **The image stays in your pane.** Under tmux, every image command moves the cursor to your
+  pane first. When tmux stops showing the pane (another window, a zoomed pane), the viewer deletes
+  the image on that client directly, and draws the last frame again when the pane comes back.
+- **View only, until you take the input.** `c` takes the input. Your keys then go to the remote
+  pane's own key handling, so `f`, `v`, the palette and the other pane keys work as if you sat at
+  that pane; clicks and the wheel go to the page. A pane whose tweb predates this sends your keys
+  to the page only. `Ctrl-]` gives the input back. While you hold it, the
   agent's input commands (`click`, `press`, `type`, `navigate`, tab changes, `tweb action`) fail
   with "a person has control of this pane". The agent's reads (`snapshot`, `text`, `screenshot`)
   still work. Closing the viewer gives the input back too.
@@ -463,18 +491,32 @@ tweb watch --pane %5                      # a pane on this machine (a hidden one
   (see [Browser engines and frame policy](#browser-engines-and-frame-policy)). A watch keeps the
   surface at full size for as long as it is connected. The pane's own terminal still gets no
   frames.
-- **Frames are paced for the link.** The default is 4 frames per second (`--fps`, at most 15). A
-  slow link drops frames: the engine keeps only the newest one, and it waits while more than 2MB
-  is unsent.
+- **Whole frames are paced for the link.** The default is 10 whole frames per second (`--fps`, at
+  most 30); patches are not paced. A slow link drops frames: the engine keeps only the newest one,
+  and it waits while more than 2MB is unsent.
 - **The far end ends with you.** The viewer runs `tweb __watch-relay` on the pane's machine. The
   relay exits when its stdin closes, or after 30 seconds without the viewer's heartbeat. The
-  warren gateway does not end a non-TTY command when the laptop goes away, so the heartbeat is
-  what stops it.
+  heartbeat also covers transports that leave commands running when a client disconnects. The
+  relay passes on each read as it arrives.
+- **Where the time goes.** Every frame and patch carries `ms`: `wait` (the paint waiting for its
+  turn), `encode`, `input` (since this watcher's last input) and `at` (the engine's clock when it
+  was sent). `TWEB_WATCH_TRACE=<file>` makes the viewer log each key it reads, each line it
+  receives with that `ms`, and each draw, all with its own clock in ms.
 - **Both ends need this version.** A pane whose tweb is older answers that it does not know
   `watch`. Update tweb on that machine and reopen the pane.
 
 Measured from a laptop to a warren workspace (aarch64), on a hidden pane: the first frame arrived
-1.1s after `tweb watch` started. A 1200x675 frame of a small test page was 21KB.
+1.1s after `tweb watch` started. A 1200x675 frame of a small test page was 21KB. Typing into a
+Wikipedia search box through a 1998x1880 watch, each character's change arrived 55-80ms after the
+key was sent, as a 28-34KB patch. With whole frames only, every change was a 1MB frame and the
+page streamed 4.6MB/s; with patches it streamed 6-60KB/s.
+
+The relay once used `std::io::copy`, which on Linux splices the socket into the pipe. On a warren
+workspace that held a frame in the relay until the next input went the other way: a frame reached
+the viewer 0.4-1.9s after the engine sent it, while a reader on the engine's socket had it within
+2ms. With a plain read and write loop, a `j` scroll through a 1414x1344 watch shows its first
+740-880KB frame 100-120ms after the key (engine 53-71ms of it), and frames leave the relay within
+4ms.
 
 ## Local Markdown
 

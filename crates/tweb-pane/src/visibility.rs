@@ -246,17 +246,31 @@ impl PollBackoff {
 /// when that window is zoomed, only for its active pane. The rule `visibleTmuxClientTtys`
 /// (electron/tmux-visibility.cjs) applies; `None` when the probe could not place the pane.
 pub fn pane_visible(probe: &TmuxProbe) -> Option<bool> {
+    visible_ttys(probe).map(|ttys| !ttys.is_empty())
+}
+
+/// The client ttys that show this pane, by the rule `pane_visible` states. A client that leaves
+/// keeps any image placed on it, so whoever drew there deletes it by writing to that tty.
+pub fn visible_ttys(probe: &TmuxProbe) -> Option<Vec<String>> {
     let (session, window, pane) = probe.placement.as_ref()?;
-    Some(probe.clients.iter().any(|client| {
-        let fields: Vec<&str> = client.split('\t').collect();
-        let [tty, client_session, client_window, zoomed, active_pane, ..] = fields[..] else {
-            return false;
-        };
-        !tty.is_empty()
-            && client_session == session
-            && client_window == window
-            && (zoomed != "1" || active_pane == pane)
-    }))
+    Some(
+        probe
+            .clients
+            .iter()
+            .filter_map(|client| {
+                let fields: Vec<&str> = client.split('\t').collect();
+                let [tty, client_session, client_window, zoomed, active_pane, ..] = fields[..]
+                else {
+                    return None;
+                };
+                let shows = !tty.is_empty()
+                    && client_session == session
+                    && client_window == window
+                    && (zoomed != "1" || active_pane == pane);
+                shows.then(|| tty.to_string())
+            })
+            .collect(),
+    )
 }
 
 pub fn run_probe(pane: &str) -> Option<TmuxProbe> {

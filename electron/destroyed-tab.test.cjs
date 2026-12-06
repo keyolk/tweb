@@ -81,8 +81,10 @@ test("all destroyed: the pane holds no tab", () => {
 });
 
 test("input reconciles first, and a close the named pane does not hold reconciles every pane", () => {
-  const input = between('if (command.kind === "input") {', "consumeRawInput();\n  }\n}");
-  assert.match(input, /^if \(command\.kind === "input"\) \{\n    reconcileDestroyedTabs\(\);/);
+  // The pane's keyboard and a person watching with control share one decoder entry.
+  assert.match(main, /if \(command\.kind === "input"\) \{\n    feedPaneInput\(command\.hex\);/);
+  const input = between("function feedPaneInput(hex) {", "consumeRawInput();\n}");
+  assert.match(input, /^function feedPaneInput\(hex\) \{\n  reconcileDestroyedTabs\(\);/);
   const closed = between('tab.on("closed", bindPane', "const wasActive = tab === currentWindows().win;");
   assert.match(closed, /if \(closedIndex < 0\) \{[\s\S]*forEachPane\(\(\) => reconcileDestroyedTabs\(\)\);/);
   assert.match(main, /function dispatchMouse\(cb, rawX, rawY, release\) \{\n  if \(!currentWindows\(\)\.win \|\| currentWindows\(\)\.win\.isDestroyed\(\)\) return;/);

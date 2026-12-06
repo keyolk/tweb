@@ -575,17 +575,17 @@ pub enum Command {
     /// you have to. The page is drawn here, in this pane: view only until `c`, Ctrl-] gives the
     /// input back, `q` quits.
     Watch {
-        /// The warren workspace the pane is on (reached with `warren ssh`). Omit for this machine.
-        workspace: Option<String>,
+        /// SSH host or alias ([user@]host). Omit both --ssh and --via to watch locally.
+        #[arg(long, value_name = "HOST", conflicts_with = "via")]
+        ssh: Option<String>,
         /// The pane to watch, e.g. `%3`. Default: the only tweb pane there.
         #[arg(long)]
         pane: Option<String>,
-        /// Frames per second at most.
-        #[arg(long, default_value_t = 4)]
+        /// Whole frames per second at most (up to 30). Small changes go as patches, unpaced.
+        #[arg(long, default_value_t = 10)]
         fps: u32,
-        /// A command that runs a program on the pane's machine instead of `warren ssh`, e.g.
-        /// `ssh devbox`.
-        #[arg(long, conflicts_with = "workspace")]
+        /// Command prefix that receives one remote shell command and forwards its stdin/stdout without a TTY.
+        #[arg(long, value_name = "COMMAND")]
         via: Option<String>,
     },
     /// internal: the far end of a `tweb watch`, run on the pane's machine.
@@ -1144,13 +1144,13 @@ pub async fn run() -> Result<()> {
             DaemonAction::Restart => daemon::restart()?,
         },
         Command::Watch {
-            workspace,
+            ssh,
             pane,
             fps,
             via,
         } => {
-            let target = match (workspace, via) {
-                (Some(workspace), _) => watch::Target::Workspace(workspace),
+            let target = match (ssh, via) {
+                (Some(host), _) => watch::Target::Ssh(host),
                 (None, Some(via)) => watch::Target::Via(via),
                 (None, None) => watch::Target::Local,
             };
