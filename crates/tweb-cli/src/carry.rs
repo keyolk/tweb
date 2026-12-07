@@ -146,10 +146,57 @@ fn allowance(workspace: &str) -> Result<Allowance> {
 }
 
 /// `tweb __carry-plan <ws> <domain>…`: the laptop engine asks which domains may go. Prints JSON.
+/// `sso` names the allowed ones that are sign-in domains (lifted by `allow_sso`): the engine asks
+/// about those every time, grant or not.
 pub fn plan(workspace: &str, domains: &[String]) -> Result<()> {
     let allowed = decide(domains, &allowance(workspace)?, workspace)?;
-    println!("{}", json!({ "workspace": workspace, "domains": allowed }));
+    println!("{}", plan_json(workspace, &allowed));
     Ok(())
+}
+
+fn plan_json(workspace: &str, allowed: &[String]) -> Value {
+    let sso: Vec<&String> = allowed.iter().filter(|domain| is_sso(domain)).collect();
+    json!({ "workspace": workspace, "domains": allowed, "sso": sso })
+}
+
+/// The longest grant `--grant` asks for: a working day. The engine holds the same cap.
+pub const GRANT_MAX_SECONDS: u64 = 12 * 60 * 60;
+
+/// `--grant`: `90s`, `30m`, `12h`, or bare seconds. For clap's `value_parser`.
+pub fn parse_grant(text: &str) -> std::result::Result<u64, String> {
+    let text = text.trim();
+    let (number, unit) = match text.char_indices().last() {
+        Some((index, unit)) if unit.is_ascii_alphabetic() => (&text[..index], Some(unit)),
+        _ => (text, None),
+    };
+    let value: u64 = number
+        .parse()
+        .map_err(|_| format!("`{text}` is not a duration (use 90s, 30m or 12h)"))?;
+    let seconds = match unit {
+        None | Some('s') => value,
+        Some('m') => value.saturating_mul(60),
+        Some('h') => value.saturating_mul(3600),
+        Some(_) => return Err(format!("`{text}` is not a duration (use 90s, 30m or 12h)")),
+    };
+    if seconds == 0 {
+        return Err("a grant has to last at least a second".into());
+    }
+    if seconds > GRANT_MAX_SECONDS {
+        return Err(format!(
+            "a grant lasts at most {}h",
+            GRANT_MAX_SECONDS / 3600
+        ));
+    }
+    Ok(seconds)
+}
+
+fn duration_text(seconds: u64) -> String {
+    let (hours, minutes, secs) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+    match (hours, minutes) {
+        (0, 0) => format!("{secs}s"),
+        (0, _) => format!("{minutes}m"),
+        _ => format!("{hours}h{minutes:02}m"),
+    }
 }
 
 /// Where `__carry-push` sends to: `TWEB_CARRY_VIA`, or the warren workspace itself. Like
@@ -340,12 +387,19 @@ pub fn carry(
     domains: &[String],
     pane: Option<&str>,
     to_pane: Option<&str>,
+    grant: Option<u64>,
 ) -> Result<()> {
     let remote = std::env::var("TWEB_AGENT_REMOTE").is_ok_and(|value| value == "1");
     let result = crate::agent::request(
         pane,
         "carry",
-        json!({ "workspace": workspace, "domains": domains, "toPane": to_pane, "remote": remote }),
+        json!({
+            "workspace": workspace,
+            "domains": domains,
+            "toPane": to_pane,
+            "remote": remote,
+            "grantSeconds": grant,
+        }),
     )?;
     let carried = result.get("carried").and_then(Value::as_u64).unwrap_or(0);
     let failed = result
@@ -362,14 +416,78 @@ pub fn carry(
         bail!("carried {carried} cookies to {workspace}{into}; {failed} failed");
     }
     println!(
-        "carried {carried} cookie{} for {} to {workspace}{into}{}",
+        "carried {carried} cookie{} for {} to {workspace}{into}{}{}",
         if carried == 1 { "" } else { "s" },
         domains.join(", "),
         if skipped > 0 {
             format!("; {skipped} skipped (partitioned)")
         } else {
             String::new()
-        }
+        },
+        grant_note(&result)
+    );
+    Ok(())
+}
+
+/// What the answer says about grants: one used, one made, or nothing.
+fn grant_note(result: &Value) -> String {
+    let Some(grant) = result.get("grant").filter(|grant| grant.is_object()) else {
+        return String::new();
+    };
+    let left = grant
+        .get("secondsLeft")
+        .and_then(Value::as_u64)
+        .map(duration_text)
+        .unwrap_or_else(|| "?".into());
+    if grant.get("created").and_then(Value::as_bool) == Some(true) {
+        format!("; granted for {left}")
+    } else {
+        format!("; allowed by a grant ({left} left)")
+    }
+}
+
+/// `tweb session grants`: the laptop engine's grants, one per line.
+pub fn grants(pane: Option<&str>) -> Result<()> {
+    let result = crate::agent::request(pane, "carry-grants", json!({}))?;
+    let list = result
+        .get("grants")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if list.is_empty() {
+        println!("no grants");
+    }
+    for grant in list {
+        let domains: Vec<&str> = grant
+            .get("domains")
+            .and_then(Value::as_array)
+            .map(|domains| domains.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        println!(
+            "{}\t{}\t{} left",
+            grant
+                .get("workspace")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            domains.join(", "),
+            duration_text(
+                grant
+                    .get("secondsLeft")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            )
+        );
+    }
+    Ok(())
+}
+
+/// `tweb session revoke [<ws>]`: takes grants back.
+pub fn revoke(workspace: Option<&str>, pane: Option<&str>) -> Result<()> {
+    let result = crate::agent::request(pane, "carry-revoke", json!({ "workspace": workspace }))?;
+    let revoked = result.get("revoked").and_then(Value::as_u64).unwrap_or(0);
+    println!(
+        "revoked {revoked} grant{}",
+        if revoked == 1 { "" } else { "s" }
     );
     Ok(())
 }
@@ -474,6 +592,42 @@ domains = ["x.example.com"]
                 "tweb-watch",
                 "tweb __session-import --pane '%3'"
             ]
+        );
+    }
+
+    #[test]
+    fn grants_parse_with_a_unit_and_stop_at_twelve_hours() {
+        assert_eq!(parse_grant("90s"), Ok(90));
+        assert_eq!(parse_grant("90"), Ok(90));
+        assert_eq!(parse_grant("30m"), Ok(1800));
+        assert_eq!(parse_grant("12h"), Ok(43_200));
+        assert!(parse_grant("13h").is_err());
+        assert!(parse_grant("0").is_err());
+        assert!(parse_grant("1d").is_err());
+        assert!(parse_grant("h").is_err());
+        assert!(parse_grant("-5m").is_err());
+    }
+
+    #[test]
+    fn the_plan_names_the_sign_in_domains_a_grant_may_not_cover() {
+        let plan = plan_json("default", &req(&[".airbusan.com", "accounts.google.com"]));
+        assert_eq!(plan["sso"], json!(["accounts.google.com"]));
+        assert_eq!(
+            plan_json("default", &req(&[".airbusan.com"]))["sso"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn the_answer_says_whether_a_grant_was_used_or_made() {
+        assert_eq!(grant_note(&json!({ "grant": null })), "");
+        assert_eq!(
+            grant_note(&json!({ "grant": { "secondsLeft": 43_200, "created": true } })),
+            "; granted for 12h00m"
+        );
+        assert_eq!(
+            grant_note(&json!({ "grant": { "secondsLeft": 125, "created": false } })),
+            "; allowed by a grant (2m left)"
         );
     }
 

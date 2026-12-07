@@ -121,10 +121,88 @@ function newPrompt(code) {
   return { code, typed: "", wrong: 0, outcome: null };
 }
 
-function promptText({ domains, count, workspace, code, secondsLeft, requester }) {
+function promptText({ domains, count, workspace, code, secondsLeft, requester, grantSeconds = 0 }) {
   const who = requester === "agent" ? "an agent asks: " : "";
+  // A grant request says so on the bar: the same two letters then allow every carry of these
+  // domains to this workspace for that long, and the person has to know that before typing them.
+  const allow = grantSeconds > 0 ? `allow this and the next ${formatDuration(grantSeconds)} of carries` : "allow";
   return `${who}carry ${count} cookie${count === 1 ? "" : "s"} (${domains.join(", ")}) → ${workspace}`
-    + ` · type ${code} to allow, Esc to refuse · ${secondsLeft}s`;
+    + ` · type ${code} to ${allow}, Esc to refuse · ${secondsLeft}s`;
+}
+
+// --- Grants: one confirmation that covers later carries ----------------------------------------
+//
+// A carry asks the person every time, which an agent working alone cannot get through: the bar
+// waits 30 seconds for a person who may be at another window. A grant is the person's answer
+// given once for a while: confirmed on the same bar, it lets carries of the same domains to the
+// same workspace go without a bar until it expires.
+//
+// Grants live in the laptop engine's memory and nowhere else. A file would be a new thing on disk
+// that turns an agent's request into a carry without the person, readable and writable by anything
+// running as the user; memory dies with the engine, as the carried cookies die with the workspace
+// engine. Only the bar creates one, and only a key from the pane's tty answers the bar.
+
+// The longest grant: a working day. Past it the person is asked again.
+const GRANT_MAX_SECONDS = 12 * 60 * 60;
+
+function formatDuration(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  if (s % 3600 === 0 && s >= 3600) return `${s / 3600}h`;
+  if (s % 60 === 0 && s >= 60) return `${s / 60}m`;
+  return `${s}s`;
+}
+
+// A requested grant length, in whole seconds: 0 for none, an error past the cap. The CLI checks
+// the same cap; this is the check that holds when something else sends the request.
+function grantSeconds(value) {
+  if (value === undefined || value === null || value === 0) return 0;
+  const seconds = Number(value);
+  if (!Number.isSafeInteger(seconds) || seconds < 0) throw new Error("a grant is a whole number of seconds");
+  if (seconds > GRANT_MAX_SECONDS) throw new Error(`a grant lasts at most ${formatDuration(GRANT_MAX_SECONDS)}`);
+  return seconds;
+}
+
+function grantDomains(domains) {
+  return [...new Set((domains || []).map((domain) => String(domain).trim().toLowerCase()))].sort();
+}
+
+function liveGrants(grants, now) {
+  return (grants || []).filter((grant) => grant.expiresAt > now);
+}
+
+// The grant that covers a carry of `domains` to `workspace` now, or null. Every requested domain
+// has to be in the grant: a grant for `.airbusan.com` says nothing about a request that adds
+// another site, however the request is worded.
+function grantCovers(grants, workspace, domains, now) {
+  const wanted = grantDomains(domains);
+  if (!wanted.length) return null;
+  return liveGrants(grants, now).find((grant) => grant.workspace === workspace
+    && wanted.every((domain) => grant.domains.includes(domain))) || null;
+}
+
+// The grants after the person confirmed one: a grant for the same workspace and domains is
+// replaced, not stacked, so the list and its expiry say what the person last chose.
+function addGrant(grants, workspace, domains, seconds, now) {
+  const granted = { workspace, domains: grantDomains(domains), grantedAt: now, expiresAt: now + seconds * 1000 };
+  const key = granted.domains.join(",");
+  const kept = liveGrants(grants, now).filter((grant) => !(grant.workspace === workspace && grant.domains.join(",") === key));
+  return { grants: [...kept, granted], grant: granted };
+}
+
+// Revokes every grant for `workspace`, or every grant when it is empty.
+function revokeGrants(grants, workspace, now) {
+  const live = liveGrants(grants, now);
+  const kept = workspace ? live.filter((grant) => grant.workspace !== workspace) : [];
+  return { grants: kept, revoked: live.length - kept.length };
+}
+
+// What `tweb session grants` shows: no values ever lived here, only names and times.
+function grantSummary(grants, now) {
+  return liveGrants(grants, now).map((grant) => ({
+    workspace: grant.workspace,
+    domains: grant.domains,
+    secondsLeft: Math.ceil((grant.expiresAt - now) / 1000),
+  }));
 }
 
 // The `cookies.set` details the workspace engine accepts from a carried list: the fields §2.3
@@ -178,4 +256,11 @@ module.exports = {
   refusesDuringPrompt,
   importableDetails,
   importCounts,
+  GRANT_MAX_SECONDS,
+  formatDuration,
+  grantSeconds,
+  grantCovers,
+  addGrant,
+  revokeGrants,
+  grantSummary,
 };

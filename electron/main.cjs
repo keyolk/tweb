@@ -7919,6 +7919,9 @@ const CARRY_AUDIT_PATH = path.join(os.homedir(), ".local", "state", "tweb", "car
 // Time for `warren ssh` to connect and the workspace engine to answer, after the person said yes.
 // With the 60s bar it stays under the CLI's 150s read timeout (agent.rs).
 const CARRY_PUSH_TIMEOUT_MS = 80_000;
+// The person's standing answers (carry.cjs, "Grants"). This engine's memory only: a restart asks
+// again, the same way a workspace restart drops the carried cookies.
+let carryGrants = [];
 
 // Runs a hidden `tweb` subcommand and resolves with the last JSON line it printed. The failure is
 // its last stderr line: these subcommands print their reason there, never a cookie.
@@ -8076,6 +8079,7 @@ async function carryCookies(params) {
   const toPane = params?.toPane ? String(params.toPane) : null;
   const byAgent = params?.remote === true;
   const paneId = tmuxPaneId();
+  let askedGrant = 0;
   const audit = {
     at: Math.floor(Date.now() / 1000), side: "laptop", ws: workspace, pane: paneId, toPane,
     domains: requested, by: byAgent ? "agent-request" : "person", confirmed: false,
@@ -8085,6 +8089,7 @@ async function carryCookies(params) {
   if (carryLib.validCode(process.env.TWEB_CARRY_TEST_CODE)) audit.testCode = true;
   try {
     if (!workspace) throw new Error("name the workspace to carry to");
+    askedGrant = carryLib.grantSeconds(params?.grantSeconds);
     const tab = currentWindows().win;
     if (!tab || tab.isDestroyed()) throw new Error("this pane has no page");
     const engine = tabEngine(tab);
@@ -8099,9 +8104,22 @@ async function carryCookies(params) {
     const plan = await runTwebJson(["__carry-plan", workspace, ...requested]);
     const domains = Array.isArray(plan.domains) ? plan.domains : [];
     audit.domains = domains;
+    // A sign-in domain lifted by `allow_sso` is asked about every time: a grant never covers one,
+    // and none is made for one.
+    const signIn = Array.isArray(plan.sso) ? plan.sso : [];
+    if (askedGrant && signIn.length) {
+      throw new Error(`a grant cannot cover a sign-in domain (${signIn.join(", ")}); carry it without --grant`);
+    }
+    const grant = signIn.length ? null : carryLib.grantCovers(carryGrants, workspace, domains, Date.now());
 
     let decision = { ask: true, banner: false, timeoutMs: carryLib.PRESENT_TIMEOUT_MS };
-    if (byAgent) {
+    if (grant) {
+      // The person already answered. The presence check exists so a bar nobody sees is not shown;
+      // with no bar it has nothing to decide.
+      decision = { ask: false };
+      audit.allowedBy = "grant";
+      audit.grantExpiresAt = Math.floor(grant.expiresAt / 1000);
+    } else if (byAgent) {
       const presence = await carryPresence(paneId);
       audit.presence = presence.human;
       decision = carryLib.presencePlan(presence.human);
@@ -8117,13 +8135,24 @@ async function carryCookies(params) {
     audit.skipped = skipped;
     if (!carry.length) throw new Error(`no cookies for ${domains.join(", ")} on this laptop: sign in here first`);
 
-    const info = { domains, count: carry.length, workspace, requester: byAgent ? "agent" : "person" };
-    if (decision.banner) ringCarryBanner(paneId, `carry ${domains.join(", ")} to ${workspace}: answer in pane ${paneId || "?"}`);
-    const outcome = await askCarry(pane, info, decision.timeoutMs);
-    audit.outcome = outcome;
-    if (outcome === "timeout") throw new Error("the person did not confirm the carry");
-    if (outcome !== "confirmed") throw new Error("the person refused the carry");
-    audit.confirmed = true;
+    let granted = null;
+    if (!grant) {
+      const info = { domains, count: carry.length, workspace, requester: byAgent ? "agent" : "person", grantSeconds: askedGrant };
+      if (decision.banner) ringCarryBanner(paneId, `carry ${domains.join(", ")} to ${workspace}: answer in pane ${paneId || "?"}`);
+      const outcome = await askCarry(pane, info, decision.timeoutMs);
+      audit.outcome = outcome;
+      if (outcome === "timeout") throw new Error("the person did not confirm the carry");
+      if (outcome !== "confirmed") throw new Error("the person refused the carry");
+      audit.confirmed = true;
+      audit.allowedBy = "bar";
+      if (askedGrant) {
+        // Made before the push: the person said yes to the grant, not to the push succeeding, and
+        // an agent retrying a failed push should not have to ask again.
+        ({ grants: carryGrants, grant: granted } = carryLib.addGrant(carryGrants, workspace, domains, askedGrant, Date.now()));
+        audit.granted = askedGrant;
+        audit.grantExpiresAt = Math.floor(granted.expiresAt / 1000);
+      }
+    }
 
     const reply = await runTwebJson(
       ["__carry-push", workspace, ...(toPane ? ["--to-pane", toPane] : [])],
@@ -8134,7 +8163,12 @@ async function carryCookies(params) {
     Object.assign(audit, { imported, failed, ok });
     const refused = failed > 0 ? `; ${failed} failed` : "";
     sendToMainTabFrame(tab, "tweb-flash", `⇄ carried ${imported} cookie${imported === 1 ? "" : "s"} to ${workspace}${refused}`);
-    return { ok, carried: imported, failed, skipped, domains, pane: reply.pane ?? toPane };
+    const standing = grant || granted;
+    return {
+      ok, carried: imported, failed, skipped, domains, pane: reply.pane ?? toPane,
+      allowedBy: grant ? "grant" : "bar",
+      grant: standing ? { secondsLeft: Math.ceil((standing.expiresAt - Date.now()) / 1000), created: Boolean(granted) } : null,
+    };
   } catch (error) {
     audit.ok = false;
     audit.error = error.message;
@@ -8142,6 +8176,20 @@ async function carryCookies(params) {
   } finally {
     writeCarryAudit(audit);
   }
+}
+
+// `tweb session grants` and `tweb session revoke`. Listing names no value; revoking only takes
+// permission away, so neither needs the person.
+function carryGrantList() {
+  return { grants: carryLib.grantSummary(carryGrants, Date.now()) };
+}
+
+function carryGrantRevoke(params) {
+  const workspace = params?.workspace ? String(params.workspace) : "";
+  const result = carryLib.revokeGrants(carryGrants, workspace, Date.now());
+  carryGrants = result.grants;
+  writeCarryAudit({ at: Math.floor(Date.now() / 1000), side: "laptop", revoke: workspace || "*", revoked: result.revoked });
+  return { revoked: result.revoked };
 }
 
 // The workspace end of a carry: the cookies `tweb __session-import` read from its stdin, into
@@ -8380,6 +8428,10 @@ async function dispatchAgentCommand(method, params) {
       return carryCookies(params);
     case "carry-import":
       return importCarriedCookies(params);
+    case "carry-grants":
+      return carryGrantList();
+    case "carry-revoke":
+      return carryGrantRevoke(params);
     case "type":
       agentTypeText(String(params.text ?? ""));
       return { ok: true };

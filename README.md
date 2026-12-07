@@ -553,6 +553,20 @@ tweb-laptop session carry default .airbusan.com              # an agent on the w
   engine asks `~/.claude/hooks/presence.py`: `present` shows the bar for 30 seconds; `reachable`
   shows it for 60 seconds and rings a banner that names the pane (never the code); `absent` fails
   at once with "the person is not at the laptop".
+- **A grant covers later carries.** An agent that works on its own cannot wait for you at every
+  carry. `--grant 12h` asks for more on the same bar ("allow this and the next 12h of carries"):
+  after you type the code, carries of the same domains to the same workspace go without a bar until
+  the grant runs out, even when you are away. A request that adds a domain is not covered. Grants
+  last 12 hours at most, live only in the laptop engine's memory (an engine restart drops them),
+  and never cover a sign-in domain lifted by `allow_sso`. Every carry a grant allows is still
+  recorded, and the laptop pane flashes it.
+
+  ```sh
+  tweb-laptop session carry default .airbusan.com --grant 12h   # asks once
+  tweb session grants                                           # workspace, domains, time left
+  tweb session revoke default                                   # take them back (all, without a name)
+  ```
+
 - **Values travel on stdin only.** The engine hands the cookies to `tweb __carry-push`, which writes
   them to the stdin of `warren ssh <ws> -- tweb __session-import`. They are never an argument, a
   log line or an answer; the agent gets counts. Both ends append a line without values to

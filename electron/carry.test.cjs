@@ -104,3 +104,55 @@ test("the workspace keeps only the carried fields, so no cookie becomes persiste
   assert.equal(carry.importableDetails({ url: "https://x.example/", name: "a" }), null);
   assert.equal(carry.importableDetails({ url: "https://x.example/", name: "a", value: "b", sameSite: "bogus" }).sameSite, undefined);
 });
+
+test("a grant covers its workspace and a subset of its domains until it expires", () => {
+  const now = 1_000_000;
+  const { grants, grant } = carry.addGrant([], "default", ["www.airbusan.com", ".AirBusan.com"], 60, now);
+  assert.deepEqual(grant.domains, [".airbusan.com", "www.airbusan.com"]);
+  assert.equal(grant.expiresAt, now + 60_000);
+  assert.equal(carry.grantCovers(grants, "default", [".airbusan.com"], now + 1), grant);
+  assert.equal(carry.grantCovers(grants, "default", ["www.airbusan.com", ".airbusan.com"], now + 1), grant);
+  // A request that adds a domain is not covered, nor one for another workspace.
+  assert.equal(carry.grantCovers(grants, "default", [".airbusan.com", ".example.com"], now + 1), null);
+  assert.equal(carry.grantCovers(grants, "other", [".airbusan.com"], now + 1), null);
+  assert.equal(carry.grantCovers(grants, "default", [], now + 1), null);
+  // Expired at the instant it runs out.
+  assert.equal(carry.grantCovers(grants, "default", [".airbusan.com"], now + 60_000), null);
+});
+
+test("a second grant for the same domains replaces the first; revoke takes them back", () => {
+  const now = 5_000;
+  let { grants } = carry.addGrant([], "default", [".a.example"], 60, now);
+  ({ grants } = carry.addGrant(grants, "default", [".a.example"], 600, now + 10));
+  ({ grants } = carry.addGrant(grants, "other", [".a.example"], 60, now + 10));
+  assert.equal(grants.length, 2);
+  assert.equal(carry.grantSummary(grants, now + 10).find((g) => g.workspace === "default").secondsLeft, 600);
+
+  const one = carry.revokeGrants(grants, "default", now + 20);
+  assert.equal(one.revoked, 1);
+  assert.deepEqual(one.grants.map((g) => g.workspace), ["other"]);
+  const all = carry.revokeGrants(grants, "", now + 20);
+  assert.equal(all.revoked, 2);
+  assert.deepEqual(all.grants, []);
+  // An expired grant is not counted as revoked: it was already gone.
+  assert.equal(carry.revokeGrants(grants, "", now + 10_000_000).revoked, 0);
+});
+
+test("a grant length is whole seconds and stops at twelve hours", () => {
+  assert.equal(carry.grantSeconds(undefined), 0);
+  assert.equal(carry.grantSeconds(null), 0);
+  assert.equal(carry.grantSeconds(90), 90);
+  assert.equal(carry.grantSeconds(carry.GRANT_MAX_SECONDS), 43_200);
+  assert.throws(() => carry.grantSeconds(carry.GRANT_MAX_SECONDS + 1), /at most 12h/);
+  assert.throws(() => carry.grantSeconds(-1), /whole number/);
+  assert.throws(() => carry.grantSeconds(1.5), /whole number/);
+  assert.throws(() => carry.grantSeconds("forever"), /whole number/);
+});
+
+test("the bar says when the code also grants later carries", () => {
+  const base = { domains: [".airbusan.com"], count: 6, workspace: "default", code: "kq", secondsLeft: 30 };
+  assert.match(carry.promptText(base), /type kq to allow, Esc/);
+  assert.match(carry.promptText({ ...base, grantSeconds: 43_200 }), /type kq to allow this and the next 12h of carries, Esc/);
+  assert.match(carry.promptText({ ...base, grantSeconds: 90 }), /next 90s of carries/);
+  assert.equal(carry.formatDuration(1800), "30m");
+});

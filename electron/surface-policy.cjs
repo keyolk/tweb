@@ -103,6 +103,8 @@ const GEOMETRY_FREE_METHODS = new Set([
   // up to a minute for the person, far too long to hold a surface for.
   "carry",
   "carry-import",
+  "carry-grants",
+  "carry-revoke",
   // `diag` reports the collapsed size as a fact about the pane. Restoring the surface to
   // answer it would make the one command that exists to describe engine state the one
   // command that changes it.

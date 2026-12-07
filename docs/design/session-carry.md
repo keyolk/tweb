@@ -1,6 +1,6 @@
 # web.session.carry — 노트북 tweb 쿠키를 workspace tweb으로 옮기기
 
-상태: 설계 (구현 전). 계약: harness `docs/design/session-surfaces.md` §4.7.
+상태: 구현됨 (`design/session-carry` 브랜치). grant(§2.4) 포함. 계약: harness `docs/design/session-surfaces.md` §4.7.
 작성: 2026-12-04.
 
 ## 1. 결론
@@ -74,6 +74,29 @@ stdin 한 줄의 JSON이다. 필드는 CDP `Network.CookieParam`과 Electron `co
   - 이유: workspace Linux에는 keyring이 없다. Chromium은 고정 키로만 암호화하므로(basic store) 영구 쿠키는 사실상 평문으로 디스크에 남는다. 세션 쿠키는 엔진이 끝나면 사라진다.
   - 결과: workspace 엔진이 재시작되면 다시 운반해야 한다. 규칙 3(쓰기 직전에 운반)과 맞는다.
 - `partitionKey`가 있는 쿠키(CHIPS)는 첫 버전에서 건너뛴다. 개수는 응답의 `skipped`에 넣는다.
+
+### 2.4 기간 한정 허가 (grant)
+
+carry마다 사람에게 묻는 방식은 혼자 일하는 agent를 막는다. 확인 띠는 30초만 기다리고, 사람은 다른 window에 있을 수 있다. 2026-12-07 에어부산 실측에서도 첫 시도가 안내보다 띠가 먼저 떠서 시간 초과로 끝났다. grant는 사람이 한 번 준 답을 정해진 시간 동안 다시 쓴다.
+
+1. agent가 `--grant <기간>`을 붙여 요청한다. 기간은 `90s`·`30m`·`12h`처럼 쓰고, 최대 12시간이다.
+2. 확인 띠가 grant를 함께 묻는다: "type kq to allow this and the next 12h of carries".
+3. 사람이 코드를 입력하면, 노트북 엔진이 grant를 만든다. grant는 workspace 하나와 도메인 목록으로 이루어진다.
+4. grant가 살아 있는 동안 같은 workspace로 가는 carry는 띠 없이 운반한다. 요청한 도메인이 모두 grant의 도메인 안에 있어야 한다.
+5. grant가 끝나거나 사람이 `tweb session revoke`를 실행하면, 다음 carry부터 다시 묻는다.
+
+| 규칙 | 이유 |
+|---|---|
+| grant는 노트북 엔진의 메모리에만 둔다 | 파일로 두면, 사용자 권한으로 도는 아무 프로세스나 grant를 쓰거나 늘릴 수 있다. 메모리는 엔진과 함께 사라진다. workspace 쪽 쿠키가 엔진과 함께 사라지는 것과 같다. 엔진을 재시작하면 다시 묻는다 |
+| grant는 확인 띠로만 만든다 | 띠는 pane tty의 키만 받는다(§2.2). agent socket의 `type`은 띠에 닿지 않는다 |
+| 도메인은 부분집합만 허용한다 | `.airbusan.com` grant가 다른 사이트를 덧붙인 요청까지 덮으면, agent가 요청 문구만 바꿔 범위를 넓힐 수 있다 |
+| 최대 12시간이다. CLI와 엔진이 따로 검사한다 | 하루 일과를 넘기면 다시 묻는다. 엔진 검사는 CLI를 거치지 않은 요청에도 걸린다 |
+| `allow_sso`로 연 sign-in 도메인에는 grant를 만들지도 쓰지도 않는다 | 회사 계정 쿠키다. `__carry-plan`이 `sso` 목록을 돌려주고, 엔진은 grant 요청을 거부한다 |
+| grant로 운반할 때 presence 검사를 건너뛴다 | presence 검사는 아무도 못 보는 띠를 띄우지 않으려고 있다. 띠가 없으면 판단할 것이 없다 |
+| grant로 운반해도 감사 기록과 flash를 남긴다 | 감사 기록에 `allowedBy: "grant"`와 `grantExpiresAt`을 남긴다. grant를 만든 carry에는 `granted`(초)를 남기고, revoke도 기록한다 |
+| 같은 workspace·도메인의 grant는 새로 만들면 교체한다 | 목록과 만료 시각이 사람이 마지막으로 고른 값을 보인다. grant를 쓰는 carry는 grant를 늘리지 않는다 |
+
+남는 위험: grant가 살아 있는 동안에는 workspace agent가 허용 도메인의 쿠키를 사람 확인 없이 다시 받는다. 범위는 config의 허용 목록 안이고, 시간은 grant 안이다.
 
 ## 3. 규칙과 구현
 

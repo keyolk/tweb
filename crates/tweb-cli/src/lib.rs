@@ -934,6 +934,10 @@ pub enum SessionAction {
     /// corporate sign-in domains (Google, Okta, Microsoft, Slack) never do unless `allow_sso`
     /// names them. The laptop pane asks the person to type a two-letter code first. The cookies
     /// arrive as session cookies: they are gone when the workspace engine restarts.
+    ///
+    /// `--grant 12h` asks for more than this carry: the same code then lets carries of these
+    /// domains to WORKSPACE go without asking until the grant runs out (12h at most, held in the
+    /// laptop engine's memory). Sign-in domains are never granted.
     Carry {
         workspace: String,
         #[arg(required = true)]
@@ -944,6 +948,22 @@ pub enum SessionAction {
         /// The workspace tweb pane to put them in. Default: the only tweb pane there.
         #[arg(long)]
         to_pane: Option<String>,
+        /// Ask the person for a standing grant this long (`90s`, `30m`, `12h`; 12h at most).
+        #[arg(long, value_parser = carry::parse_grant)]
+        grant: Option<u64>,
+    },
+    /// List the grants the laptop engine holds: workspace, domains and time left.
+    Grants {
+        /// The laptop tweb pane whose engine holds them.
+        #[arg(long)]
+        pane: Option<String>,
+    },
+    /// Take back grants: every one for WORKSPACE, or all of them.
+    Revoke {
+        workspace: Option<String>,
+        /// The laptop tweb pane whose engine holds them.
+        #[arg(long)]
+        pane: Option<String>,
     },
 }
 
@@ -1210,7 +1230,18 @@ pub async fn run() -> Result<()> {
                 domains,
                 pane,
                 to_pane,
-            } => carry::carry(&workspace, &domains, pane.as_deref(), to_pane.as_deref())?,
+                grant,
+            } => carry::carry(
+                &workspace,
+                &domains,
+                pane.as_deref(),
+                to_pane.as_deref(),
+                grant,
+            )?,
+            SessionAction::Grants { pane } => carry::grants(pane.as_deref())?,
+            SessionAction::Revoke { workspace, pane } => {
+                carry::revoke(workspace.as_deref(), pane.as_deref())?
+            }
         },
         Command::CarryPlanInternal { workspace, domains } => carry::plan(&workspace, &domains)?,
         Command::CarryPushInternal { workspace, to_pane } => {
