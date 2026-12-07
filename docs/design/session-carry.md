@@ -94,7 +94,7 @@ carry마다 사람에게 묻는 방식은 혼자 일하는 agent를 막는다. �
 | `allow_sso`로 연 sign-in 도메인에는 grant를 만들지도 쓰지도 않는다 | 회사 계정 쿠키다. `__carry-plan`이 `sso` 목록을 돌려주고, 엔진은 grant 요청을 거부한다 |
 | grant로 운반할 때 presence 검사를 건너뛴다 | presence 검사는 아무도 못 보는 띠를 띄우지 않으려고 있다. 띠가 없으면 판단할 것이 없다 |
 | grant로 운반해도 감사 기록과 flash를 남긴다 | 감사 기록에 `allowedBy: "grant"`와 `grantExpiresAt`을 남긴다. grant를 만든 carry에는 `granted`(초)를 남기고, revoke도 기록한다 |
-| 같은 workspace·도메인의 grant는 새로 만들면 교체한다 | 목록과 만료 시각이 사람이 마지막으로 고른 값을 보인다. grant를 쓰는 carry는 grant를 늘리지 않는다 |
+| 같은 workspace·도메인의 grant는 새로 만들면 교체한다 | 목록과 만료 시각이 사람이 마지막으로 고른 값을 보인다. grant를 쓰는 carry는 grant를 늘리지 않는다. 살아 있는 grant가 덮는 요청에 `--grant`를 붙여도 띠 없이 기존 grant로 운반하고 연장하지 않는다. 연장하려면 `revoke` 뒤에 다시 요청한다 |
 
 남는 위험: grant가 살아 있는 동안에는 workspace agent가 허용 도메인의 쿠키를 사람 확인 없이 다시 받는다. 범위는 config의 허용 목록 안이고, 시간은 grant 안이다.
 
