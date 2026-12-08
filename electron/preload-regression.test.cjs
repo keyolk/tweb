@@ -183,6 +183,15 @@ test("an element that declares its own pointer cursor keeps its hint", () => {
   const rank = source.slice(source.indexOf("function targetRank(element, opaqueFrames)"),
     source.indexOf("function uniqueVisibleTargets("));
   assert.match(rank, /if \(isTag\(element, "a"\)\) return 1;/);
+  // The bar the tabs tile is dropped when its top sits off the first tab's cell (Coupang: 2px), or
+  // its badge clicks the seam between two tabs. Only a rank-0 box, only when >= 2 outermost targets
+  // inside cover >= 90% of it.
+  const tiled = source.slice(source.indexOf("const TILED_WRAPPER_COVERAGE"),
+    source.indexOf("function interactiveTargets()"));
+  assert.match(tiled, /const TILED_WRAPPER_COVERAGE = 0\.9;/);
+  assert.match(tiled, /if \(targetRank\(item\.element, opaqueFrames\) > 0\) return true;/);
+  assert.match(tiled, /if \(outermost\.length < 2\) return true;/);
+  assert.match(source, /const targets = dropTiledWrappers\(found, opaqueFrames\);/);
 
   // Computed style reports the inherited value, so it cannot answer "did this
   // element declare a cursor itself" — only the sheets can.
