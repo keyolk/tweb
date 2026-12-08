@@ -141,7 +141,17 @@ impl Target {
 
 /// The relay command line for a target.
 fn relay_command(target: &Target, pane: Option<&str>) -> Result<Command> {
-    let mut remote = "tweb __watch-relay".to_string();
+    remote_tweb(target, "__watch-relay", pane)
+}
+
+/// `tweb <subcommand> [--pane P]` run on the target's machine, with stdin and stdout as the link.
+/// `web.session.carry` (carry.rs) rides the same transport.
+pub(crate) fn remote_tweb(
+    target: &Target,
+    subcommand: &str,
+    pane: Option<&str>,
+) -> Result<Command> {
+    let mut remote = format!("tweb {subcommand}");
     if let Some(pane) = pane {
         remote.push_str(" --pane ");
         remote.push_str(&shell_quote(pane));
@@ -149,7 +159,7 @@ fn relay_command(target: &Target, pane: Option<&str>) -> Result<Command> {
     Ok(match target {
         Target::Local => {
             let mut command = Command::new(std::env::current_exe()?);
-            command.arg("__watch-relay");
+            command.arg(subcommand);
             if let Some(pane) = pane {
                 command.args(["--pane", pane]);
             }
@@ -174,7 +184,7 @@ fn relay_command(target: &Target, pane: Option<&str>) -> Result<Command> {
     })
 }
 
-fn shell_quote(text: &str) -> String {
+pub(crate) fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 

@@ -35,6 +35,7 @@ const FILES: &[(&str, &str)] = &[
         "watch-stream.cjs",
         include_str!("../../../electron/watch-stream.cjs"),
     ),
+    ("carry.cjs", include_str!("../../../electron/carry.cjs")),
     (
         "watch-encode-worker.cjs",
         include_str!("../../../electron/watch-encode-worker.cjs"),

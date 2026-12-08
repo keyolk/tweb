@@ -220,6 +220,8 @@ pub(crate) fn read_timeout(method: &str, params: &Value) -> Duration {
             .max(params.get("ms").and_then(Value::as_u64).unwrap_or(0)),
         // `tweb learn` and `record wait` wait on a person doing a flow by hand.
         "record-wait" => params.get("timeout").and_then(Value::as_u64).unwrap_or(0),
+        // A carry waits up to 60s for the person to answer, then for the workspace to import.
+        "carry" => 150_000,
         _ => 0,
     };
     READ_TIMEOUT.max(Duration::from_millis(asked) + Duration::from_secs(15))
@@ -893,7 +895,8 @@ fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
-    let read = |at: usize| -> Option<u32> { Some(u32::from_be_bytes(bytes[at..at + 4].try_into().ok()?)) };
+    let read =
+        |at: usize| -> Option<u32> { Some(u32::from_be_bytes(bytes[at..at + 4].try_into().ok()?)) };
     Some((read(16)?, read(20)?))
 }
 
@@ -1391,7 +1394,10 @@ mod tests {
     fn decode_base64_reads_padded_and_unpadded() {
         assert_eq!(super::decode_base64("aGk=").unwrap(), b"hi");
         assert_eq!(super::decode_base64("aGk").unwrap(), b"hi");
-        assert_eq!(super::decode_base64("aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
+        assert_eq!(
+            super::decode_base64("aGVsbG8gd29ybGQ=").unwrap(),
+            b"hello world"
+        );
         assert!(super::decode_base64("a$==").is_err());
         let png = super::decode_base64(PNG).unwrap();
         assert_eq!(super::png_size(&png), Some((1, 1)));
@@ -1404,8 +1410,15 @@ mod tests {
         let shot = dir.join("s.png").to_string_lossy().into_owned();
 
         let mut params = json!({ "path": shot });
-        assert_eq!(super::take_output_path("screenshot", &mut params), Some(shot.clone()));
-        assert_eq!(params, json!({}), "the engine must not get a path on its own disk");
+        assert_eq!(
+            super::take_output_path("screenshot", &mut params),
+            Some(shot.clone())
+        );
+        assert_eq!(
+            params,
+            json!({}),
+            "the engine must not get a path on its own disk"
+        );
         let mut result = json!({ "png": PNG });
         super::keep_output_here("screenshot", &shot, &mut result).unwrap();
         assert_eq!(result["path"], json!(shot));

@@ -56,6 +56,7 @@ electron-check: electron-test ## Check the Electron JavaScript syntax
 	node --check electron/engine-capabilities.cjs
 	node --check electron/agent-handoff.cjs
 	node --check electron/agent-presence.cjs
+	node --check electron/carry.cjs
 	node --check electron/recorder.cjs
 	node --check electron/webkit/engine.cjs
 	node --check electron/webkit/helper.cjs
