@@ -4,7 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
-const { pressEvents, typeSteps, typedKeys, insertedText, parseChord } = require("./agent-key.cjs");
+const { pressEvents, typeSteps, typedKeys, insertedText, terminalKeyText, parseChord } = require("./agent-key.cjs");
 
 const types = (events) => events.map((event) => event.type);
 const charOf = (events) => events.find((event) => event.type === "char")?.keyCode ?? null;
@@ -62,8 +62,30 @@ test("the arrow keys are translated to their Accelerator names", () => {
 test("keys the two schemes already agree on are passed through", () => {
   for (const key of ["Enter", "Tab", "Escape", "Backspace", "PageDown", "Home", "End", "F5"]) {
     assert.strictEqual(pressEvents(key, [])[0].keyCode, key);
+  }
+  for (const key of ["Tab", "Escape", "Backspace", "PageDown", "Home", "End", "F5"]) {
     assert.strictEqual(charOf(pressEvents(key, [])), null, `${key} types nothing on its own`);
   }
+});
+
+// Chromium submits a form, breaks a textarea line and splits a contenteditable paragraph on the
+// keypress. Without the char event Coupang's search form never searched on `press Enter`.
+test("Enter sends the carriage return a keyboard sends", () => {
+  assert.deepStrictEqual(types(pressEvents("Enter", [])), ["keyDown", "char", "keyUp"]);
+  assert.strictEqual(charOf(pressEvents("Enter", [])), "\r");
+  assert.strictEqual(charOf(pressEvents("Enter", ["shift"])), "\r", "Shift+Enter is a line break");
+  assert.strictEqual(charOf(pressEvents("Enter", ["meta"])), null, "Cmd+Enter is a shortcut");
+});
+
+test("a key from the terminal inserts its own text, and Enter a carriage return", () => {
+  assert.strictEqual(terminalKeyText("a", []), "a");
+  assert.strictEqual(terminalKeyText("A", ["shift"]), "A");
+  assert.strictEqual(terminalKeyText("Enter", []), "\r");
+  assert.strictEqual(terminalKeyText("Enter", ["shift"]), "\r");
+  assert.strictEqual(terminalKeyText("Enter", ["control"]), "");
+  assert.strictEqual(terminalKeyText("k", ["meta"]), "");
+  assert.strictEqual(terminalKeyText("Escape", []), "");
+  assert.strictEqual(terminalKeyText("Tab", []), "");
 });
 
 // The keydown fires for "Space" either way; without the char event nothing is inserted.
@@ -156,7 +178,7 @@ test("type keeps a space and an uppercase letter as characters, not shift chords
 test("type turns a newline and a tab into the Enter and Tab keys", () => {
   const steps = typeSteps("a\n\tb");
   assert.deepStrictEqual(steps.map((step) => step.key), ["a", "Enter", "Tab", "b"]);
-  assert.deepStrictEqual(types(steps[1].events), ["keyDown", "keyUp"], "Enter inserts no character");
+  assert.deepStrictEqual(types(steps[1].events), ["keyDown", "char", "keyUp"], "Enter is a real Enter");
 });
 
 // Hangul and emoji have no keyCode Chromium accepts, so they stay one insertText run rather

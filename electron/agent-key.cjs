@@ -27,7 +27,13 @@ const ACCELERATOR_KEYS = new Map([
 // Named keys that insert a character. Chromium fires the keydown for "Space" but inserts
 // nothing without a matching char event, and no caller should have to know that pressing
 // the space bar is spelled " " here while every other key is spelled by name.
-const CHAR_FOR_NAMED_KEY = new Map([["Space", " "]]);
+//
+// Enter is one too. Chromium runs a form's implicit submission, a textarea's newline and a
+// contenteditable's paragraph break off the keypress, not the keydown, so an Enter with no
+// char event reached the page as keydown/keyup only: Coupang's search box (a plain
+// `<form action="/np/search">`) never searched, on the real key path and on `press Enter`
+// alike. A real keyboard sends keydown, keypress '\r', keyup.
+const CHAR_FOR_NAMED_KEY = new Map([["Space", " "], ["Enter", "\r"]]);
 
 // Which modifiers suppress text insertion. Control and Meta make the keystroke a shortcut
 // rather than typing; Shift and Alt still produce a character. Sending a char event under
@@ -58,6 +64,17 @@ const CHORD_MODIFIERS = new Map([
   ["alt", "alt"], ["option", "alt"], ["opt", "alt"],
   ["shift", "shift"],
 ]);
+
+/// The text a key from the terminal inserts when the key report carried none of its own.
+///
+/// A printable key is its own text; Enter is '\r' (see CHAR_FOR_NAMED_KEY). Control and
+/// Meta make it a shortcut, which inserts nothing. Unlike `insertedText`, Shift is not
+/// applied: the terminal already reports the shifted character as the key.
+function terminalKeyText(key, modifiers = []) {
+  if (modifiers.some((modifier) => NON_TEXT_MODIFIERS.has(modifier))) return "";
+  if (key === "Enter") return CHAR_FOR_NAMED_KEY.get("Enter");
+  return key.length === 1 ? key : "";
+}
 
 /// Split a chord like "Meta+k" into its key and modifiers.
 ///
@@ -144,4 +161,4 @@ function typedKeys(steps) {
   return steps.filter((step) => step.key !== undefined).map((step) => step.key);
 }
 
-module.exports = { pressEvents, typeSteps, typedKeys, insertedText, parseChord, ACCELERATOR_KEYS };
+module.exports = { pressEvents, typeSteps, typedKeys, insertedText, terminalKeyText, parseChord, ACCELERATOR_KEYS };
