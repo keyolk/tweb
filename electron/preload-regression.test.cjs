@@ -175,6 +175,14 @@ test("an element that declares its own pointer cursor keeps its hint", () => {
     source.indexOf("function hasPointerIntent(element)"));
   assert.match(owns, /element\.style\?\.cursor === "pointer"/);
   assert.match(owns, /aria-label/);
+  // An href-less `<a>` under a pointer bar is a tab whose click the isolated world cannot see
+  // (Coupang's product tabs: one badge for four tabs).
+  assert.match(owns, /if \(isTag\(element, "a"\)\) return true;/);
+  // ...and it outranks the bar that shares the first tab's corner, or that tab's badge clicks
+  // the bar's centre, between two other tabs.
+  const rank = source.slice(source.indexOf("function targetRank(element, opaqueFrames)"),
+    source.indexOf("function uniqueVisibleTargets("));
+  assert.match(rank, /if \(isTag\(element, "a"\)\) return 1;/);
 
   // Computed style reports the inherited value, so it cannot answer "did this
   // element declare a cursor itself" — only the sheets can.
