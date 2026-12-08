@@ -698,8 +698,13 @@ fn render_inner(method: &str, result: &Value) -> String {
                             format!(" {mb}MB{}", if shared { " shared" } else { "" })
                         })
                         .unwrap_or_default();
+                    let sound = if tab.get("audible").and_then(Value::as_bool) == Some(true) {
+                        " ♪"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "{}{}{}{} {} {}",
+                        "{}{}{}{}{} {} {}",
                         if tab.get("active").and_then(Value::as_bool).unwrap_or(false) {
                             "*"
                         } else {
@@ -708,6 +713,7 @@ fn render_inner(method: &str, result: &Value) -> String {
                         tab.get("index").and_then(Value::as_i64).unwrap_or(-1),
                         engine,
                         memory,
+                        sound,
                         text_field(tab, "title"),
                         text_field(tab, "url")
                     )
@@ -1012,6 +1018,60 @@ fn presence_marker(entry: &Value) -> String {
     out
 }
 
+/// ` ♪` when a tab of the pane is making sound, naming the tab when it is not the one on screen
+/// (a background YouTube tab is the usual culprit), and where the pane is in tmux: with many panes
+/// open, the pane id alone does not say which window to go to.
+fn sound_marker(entry: &Value, location: Option<&str>) -> String {
+    let tabs = entry
+        .pointer("/status/tabs/tabs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let playing: Vec<&Value> = tabs
+        .iter()
+        .filter(|tab| tab.get("audible").and_then(Value::as_bool) == Some(true))
+        .collect();
+    if playing.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(" ♪");
+    let background: Vec<String> = playing
+        .iter()
+        .filter(|tab| tab.get("active").and_then(Value::as_bool) != Some(true))
+        .filter_map(|tab| tab.get("index").and_then(Value::as_i64))
+        .map(|index| index.to_string())
+        .collect();
+    if !background.is_empty() {
+        out.push_str(&format!("tab{}", background.join(",")));
+    }
+    if let Some(location) = location.filter(|location| !location.is_empty()) {
+        out.push_str(&format!("@{location}"));
+    }
+    out
+}
+
+/// `session:window` of a tmux pane, or None outside tmux or for a pane tmux does not know.
+fn tmux_location(pane: &str) -> Option<String> {
+    if !pane.starts_with('%') {
+        return None;
+    }
+    let output = std::process::Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{session_name}:#{window_index}",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
 pub fn list_panes(as_json: bool) -> Result<()> {
     let sockets = discover_sockets();
     let mut entries = Vec::new();
@@ -1035,9 +1095,22 @@ pub fn list_panes(as_json: bool) -> Result<()> {
     }
     for entry in &entries {
         let active = active_tab(entry.get("status").unwrap_or(&Value::Null));
+        let pane = text_field(entry, "pane");
+        let sound = if entry
+            .pointer("/status/tabs/tabs")
+            .and_then(Value::as_array)
+            .is_some_and(|tabs| {
+                tabs.iter()
+                    .any(|tab| tab.get("audible").and_then(Value::as_bool) == Some(true))
+            }) {
+            sound_marker(entry, tmux_location(&pane).as_deref())
+        } else {
+            String::new()
+        };
         println!(
-            "{}{} {} {}",
-            text_field(entry, "pane"),
+            "{}{}{} {} {}",
+            pane,
+            sound,
             presence_marker(entry),
             text_field(&active, "title"),
             text_field(&active, "url")
@@ -1164,6 +1237,44 @@ mod tests {
             "*0 [electron] 2007MB Office http://localhost:8796/\n \
              1 [electron] 310MB shared Brief file:///b.html\n \
              2 [chrome] Okta https://okta.test/\n"
+        );
+    }
+
+    #[test]
+    fn a_tab_making_sound_is_marked() {
+        let result = json!({ "tabs": [
+            { "index": 0, "active": false, "engine": "electron", "audible": true,
+              "title": "Music", "url": "https://www.youtube.com/watch?v=x" },
+            { "index": 1, "active": true, "engine": "electron", "audible": false,
+              "title": "Search", "url": "https://www.google.com/" },
+        ] });
+        assert_eq!(
+            super::render("tabs", &result),
+            " 0 [electron] ♪ Music https://www.youtube.com/watch?v=x\n\
+             *1 [electron] Search https://www.google.com/\n"
+        );
+    }
+
+    #[test]
+    fn panes_name_the_background_tab_making_sound_and_where_the_pane_is() {
+        let entry = |audible: [bool; 2]| {
+            json!({ "pane": "%205", "status": { "tabs": { "tabs": [
+                { "index": 0, "active": false, "audible": audible[0] },
+                { "index": 1, "active": true, "audible": audible[1] },
+            ] } } })
+        };
+        assert_eq!(
+            super::sound_marker(&entry([true, false]), Some("main:3")),
+            " ♪tab0@main:3"
+        );
+        assert_eq!(
+            super::sound_marker(&entry([false, true]), Some("main:3")),
+            " ♪@main:3"
+        );
+        assert_eq!(super::sound_marker(&entry([false, true]), None), " ♪");
+        assert_eq!(
+            super::sound_marker(&entry([false, false]), Some("main:3")),
+            ""
         );
     }
 
