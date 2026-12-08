@@ -23,9 +23,11 @@ concurrency:
 
 jobs:
   check:
-    # macOS, where tweb is developed and where the WebKit engine and native input crates
-    # compile for real instead of to stubs.
-    runs-on: macos-15
+    # Linux, not macOS: the hosted macOS runners stopped picking up jobs on 2026-12-08 (the
+    # release builds were cancelled "not acquired by Runner"), and the check must not wait on
+    # them. The WebKit engine and native input crates compile to stubs here; the engine app
+    # embedding and every JS test run the same.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
