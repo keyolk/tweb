@@ -1633,7 +1633,12 @@ installPrintShim();
     return 0;
   }
 
-  function uniqueVisibleTargets(elements, classify, opaqueFrames) {
+  // `accept`, when given, is asked before a candidate may take a cell. A candidate it turns away
+  // must not hold the cell either, or the one it beat goes with it: on Google's image results the
+  // card's `<a>` shares its corner with the thumbnail's `[role=button]`, comes first and ties on
+  // rank, so it kept the cell; its centre is under the thumbnail, so `reachableAt` then dropped
+  // it, and no image in the row had a badge.
+  function uniqueVisibleTargets(elements, classify, opaqueFrames, accept) {
     const seen = new Set();
     // cell -> index into `targets`, so a later element can take a cell over rather
     // than merely being dropped by it.
@@ -1646,6 +1651,7 @@ installPrintShim();
       if (rect.width > innerWidth * 0.98 && rect.height > innerHeight * 0.8) continue;
       const point = `${Math.round(rect.left / 4)},${Math.round(rect.top / 4)}`;
       seen.add(element);
+      if (accept?.({ element, rect }) === false) continue;
       const held = occupied.get(point);
       // One hint per visual box — but the cell is keyed on the top-left corner, and a
       // wrapper shares that corner with its child while always coming FIRST in document
@@ -2300,7 +2306,7 @@ installPrintShim();
     const opaqueFrames = new Set(opaqueFrameTargets(roots));
     const found = uniqueVisibleTargets(hitTestTargets([...elements, ...opaqueFrames]), (element) => ({
       nativeSurface: isTag(element, "canvas"),
-    }), opaqueFrames).filter((item) => !item.element.matches("video,audio")
+    }), opaqueFrames, (item) => !item.element.matches("video,audio")
       && (!item.element.matches("iframe,frame") || opaqueFrames.has(item.element))
       && reachableAt(item));
     const targets = dropTiledWrappers(found, opaqueFrames);

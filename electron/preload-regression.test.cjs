@@ -17,7 +17,7 @@ function assertPreload(source) {
   // wrapper shares its child's corner and always precedes it: measured on a Google Meet
   // call, 58 of 503 collected elements were lost that way, including every button in the
   // control bar, which `snapshot` then reported as "generic".
-  const unique = source.slice(source.indexOf("function uniqueVisibleTargets(elements, classify, opaqueFrames)"),
+  const unique = source.slice(source.indexOf("function uniqueVisibleTargets(elements, classify, opaqueFrames, accept)"),
     source.indexOf("// `<form>` exposes its controls as own properties"));
   assert.match(unique, /const occupied = new Map\(\);/);
   assert.match(unique, /targets\[held\] = \{ element, rect, \.\.\.\(classify\?\.\(element\) \|\| \{\}\) \};/);
@@ -79,7 +79,7 @@ function assertPreload(source) {
   // the frame around it had a badge. Ranked above a bare layout box, below a real control.
   assert.match(source, /if \(opaqueFrames\?\.has\(element\)\) return 3;/);
   assert.match(source, /function targetRank\(element, opaqueFrames\)/);
-  assert.match(source, /function uniqueVisibleTargets\(elements, classify, opaqueFrames\)/);
+  assert.match(source, /function uniqueVisibleTargets\(elements, classify, opaqueFrames, accept\)/);
   assert.match(source, /targetRank\(element, opaqueFrames\) <= targetRank\(targets\[held\]\.element, opaqueFrames\)/);
 
   // Focus has to be able to GET into such a frame, or its own pass never runs. The frame
