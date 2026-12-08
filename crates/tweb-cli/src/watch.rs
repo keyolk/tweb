@@ -259,8 +259,15 @@ fn kitty_patch(id: u32, png_base64: &str, x: u64, y: u64) -> Vec<String> {
 enum Input {
     Text(String),
     Key(&'static str, Vec<&'static str>),
-    Click { col: u16, row: u16 },
-    Wheel { col: u16, row: u16, down: bool },
+    Click {
+        col: u16,
+        row: u16,
+    },
+    Wheel {
+        col: u16,
+        row: u16,
+        down: bool,
+    },
     Release,
     /// Keys as the terminal sent them, for the watched pane's own key decoder.
     Raw(Vec<u8>),
@@ -501,7 +508,11 @@ struct Viewer {
 
 fn open_trace() -> Option<std::fs::File> {
     let path = std::env::var_os("TWEB_WATCH_TRACE")?;
-    std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
 }
 
 fn trace_line(file: &mut Option<std::fs::File>, text: std::fmt::Arguments) {
@@ -597,7 +608,10 @@ impl Viewer {
         // Two ids in turn: the new frame goes in under the id not on screen, and the one on screen
         // is deleted only after it. Re-sending the same id blanks the page in a terminal that drops
         // the old image at the first chunk, for as long as the whole PNG takes to cross tmux.
-        let (next, shown) = (self.ids()[usize::from(!self.back)], self.ids()[usize::from(self.back)]);
+        let (next, shown) = (
+            self.ids()[usize::from(!self.back)],
+            self.ids()[usize::from(self.back)],
+        );
         for command in kitty_image(next, png, place) {
             buffer.push_str(&anchored(&command, self.origin, place.col, self.in_tmux));
         }
@@ -732,8 +746,11 @@ fn view(size: (u16, u16, u16, u16)) -> Value {
     json!({ "cols": size.0, "rows": rows, "width": size.2, "height": height })
 }
 
+/// A pane's columns, rows, pixel width and pixel height.
+type Cells = (u16, u16, u16, u16);
+
 /// The pane's cells and pixels, and under tmux its top-left cell on the terminal.
-fn grid() -> ((u16, u16, u16, u16), Option<(u32, u32)>) {
+fn grid() -> (Cells, Option<(u32, u32)>) {
     let geometry = tweb_pane::terminal::window_geometry();
     geometry.map_or(((80, 24, 640, 384), None), |geometry| {
         let size = geometry.size;
@@ -773,7 +790,10 @@ pub fn watch(target: Target, pane: Option<&str>, fps: u32) -> Result<()> {
             if let Ok(value) = serde_json::from_str::<Value>(&line) {
                 if let Some(event) = value.get("event").and_then(Value::as_str) {
                     let ms = value.get("ms").map(Value::to_string).unwrap_or_default();
-                    trace_line(&mut reader_trace, format_args!("recv {event} {} {ms}", line.len()));
+                    trace_line(
+                        &mut reader_trace,
+                        format_args!("recv {event} {} {ms}", line.len()),
+                    );
                 }
                 if events.send(Event::Line(value)).is_err() {
                     return;
@@ -1225,7 +1245,11 @@ mod tests {
         // ^] gives the input back; what follows in the same read was typed for view mode.
         assert_eq!(
             control_input(b"\x1b[A\x1dq"),
-            vec![Input::Raw(b"\x1b[A".to_vec()), Input::Release, Input::Raw(b"q".to_vec())]
+            vec![
+                Input::Raw(b"\x1b[A".to_vec()),
+                Input::Release,
+                Input::Raw(b"q".to_vec())
+            ]
         );
         // A button release reports nothing.
         assert_eq!(control_input(b"\x1b[<0;5;3m"), vec![]);

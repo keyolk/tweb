@@ -352,7 +352,10 @@ mod tests {
         let before = phys_footprint(std::process::id() as i32).expect("own pid is readable");
         let held: Vec<u8> = vec![1; 64 << 20];
         let after = phys_footprint(std::process::id() as i32).unwrap();
-        assert!(after >= before + (48 << 20), "before {before} after {after}");
+        assert!(
+            after >= before + (48 << 20),
+            "before {before} after {after}"
+        );
         drop(held);
         assert_eq!(phys_footprint(-1), None);
     }
