@@ -249,10 +249,13 @@ function relayInputEvents(kind, data = {}) {
     // `char` is what puts a printable key into a text field; a bare keyDown/keyUp pair
     // moves focus and fires shortcuts but types nothing. Non-printable keys (arrows,
     // Escape) must NOT get one — Chromium would insert the name as literal text.
-    const printable = key.length === 1;
+    // Enter is the exception: its char is '\r', and Chromium submits a form, breaks a
+    // textarea line and splits a contenteditable paragraph on that keypress, not on the
+    // keydown (the same gap agent-key.cjs closes for the pane).
+    const text = key.length === 1 ? key : key === "Enter" ? "\r" : null;
     const modifiers = data.modifiers || [];
     const events = [{ type: "keyDown", keyCode: key, modifiers }];
-    if (printable) events.push({ type: "char", keyCode: key, modifiers });
+    if (text !== null) events.push({ type: "char", keyCode: text, modifiers });
     events.push({ type: "keyUp", keyCode: key, modifiers });
     return events;
   }
