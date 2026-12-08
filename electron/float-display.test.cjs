@@ -128,6 +128,12 @@ test("a named key gets no char event", () => {
   assert.deepEqual(events.map((e) => e.type), ["keyDown", "keyUp"]);
 });
 
+test("Enter gets the carriage return a keyboard sends, so a form submits", () => {
+  const events = relayInputEvents("key", { key: "Enter" });
+  assert.deepEqual(events.map((e) => e.type), ["keyDown", "char", "keyUp"]);
+  assert.equal(events[1].keyCode, "\r");
+});
+
 test("modifiers ride along with every kind of event", () => {
   const modifiers = ["shift", "meta"];
   for (const event of relayInputEvents("mouse", { x: 1, y: 1, modifiers })) {

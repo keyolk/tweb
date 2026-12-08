@@ -134,7 +134,7 @@ const {
   restoredLayoutScript,
   presentedFrameScript, acceptsRestoredPaint, layoutPixels,
 } = require("./surface-policy.cjs");
-const { pressEvents, typeSteps, typedKeys, parseChord } = require("./agent-key.cjs");
+const { pressEvents, typeSteps, typedKeys, parseChord, terminalKeyText } = require("./agent-key.cjs");
 const { pdfKeyAction, pdfViewportScript, findPdfFrame } = require("./pdf-frame.cjs");
 const { recoveryDecision } = require("./renderer-recovery.cjs");
 const { rendererUsage, memoryDecision } = require("./renderer-memory.cjs");
@@ -11426,7 +11426,7 @@ function dispatchNamedKey(key, modifierMask = 1, eventKind = 1, textCodepoints =
     const text = pressed
       ? textCodepoints.length > 0
         ? textCodepoints.map((value) => keyName(value) || "").join("")
-        : key.length === 1 && !control && !modifiers.includes("meta") ? key : ""
+        : terminalKeyText(key, modifiers)
       : "";
     dispatchEditKey(currentWindows().win, key, text, modifiers, eventKind);
     return;
@@ -11497,9 +11497,7 @@ function dispatchNamedKey(key, modifierMask = 1, eventKind = 1, textCodepoints =
   const text = eventKind !== 3
     ? textCodepoints.length > 0
       ? textCodepoints.map((value) => keyName(value) || "").join("")
-      : key.length === 1 && !modifiers.includes("control") && !modifiers.includes("meta")
-        ? key
-        : ""
+      : terminalKeyText(key, modifiers)
     : "";
   // Passthrough and insert mode both hand the page real keys. Anything routed
   // through the renderer arrives untrusted, and sites gate their shortcuts on
