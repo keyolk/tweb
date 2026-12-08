@@ -45,6 +45,7 @@ electron-check: electron-test ## Check the Electron JavaScript syntax
 	node --check electron/cdp/backend.cjs
 	node --check electron/cdp/connection.cjs
 	node --check electron/cdp/damage.cjs
+	node --check electron/cdp/find-frames.cjs
 	node --check electron/cdp/engine.cjs
 	node --check electron/cdp/input.cjs
 	node --check electron/cdp/preload-bridge.cjs
