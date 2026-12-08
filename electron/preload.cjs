@@ -1637,7 +1637,8 @@ installPrintShim();
   // must not hold the cell either, or the one it beat goes with it: on Google's image results the
   // card's `<a>` shares its corner with the thumbnail's `[role=button]`, comes first and ties on
   // rank, so it kept the cell; its centre is under the thumbnail, so `reachableAt` then dropped
-  // it, and no image in the row had a badge.
+  // it, and no image in the row had a badge. `accept` may answer `{ rect }` instead of `true` to
+  // put the candidate on a smaller box: see `clickableRect`.
   function uniqueVisibleTargets(elements, classify, opaqueFrames, accept) {
     const seen = new Set();
     // cell -> index into `targets`, so a later element can take a cell over rather
@@ -1646,12 +1647,15 @@ installPrintShim();
     const targets = [];
     for (const element of elements) {
       if (!(isElement(element)) || seen.has(element) || element.matches(":disabled,[aria-disabled=true],[inert]")) continue;
-      const rect = visibleRect(element);
+      let rect = visibleRect(element);
       if (!rect) continue;
       if (rect.width > innerWidth * 0.98 && rect.height > innerHeight * 0.8) continue;
-      const point = `${Math.round(rect.left / 4)},${Math.round(rect.top / 4)}`;
       seen.add(element);
-      if (accept?.({ element, rect }) === false) continue;
+      const accepted = accept?.({ element, rect });
+      if (accepted === false) continue;
+      // A partly covered target is placed, keyed and clicked by the part a click still reaches.
+      if (accepted?.rect) rect = accepted.rect;
+      const point = `${Math.round(rect.left / 4)},${Math.round(rect.top / 4)}`;
       const held = occupied.get(point);
       // One hint per visual box — but the cell is keyed on the top-left corner, and a
       // wrapper shares that corner with its child while always coming FIRST in document
@@ -1993,6 +1997,44 @@ installPrintShim();
     return composedSelfOrAncestor(hit, element) || element.contains(hit);
   }
 
+  // Where a hint for `item` can go: `true` when its centre is clickable, `{ rect }` for the strip
+  // of its box that the element covering the centre leaves free, `false` when there is none.
+  //
+  // A Google image card is an `<a>` over the whole card with the thumbnail's own button laid on
+  // its top 192px; the title and source line below are the link's. The centre is under the
+  // thumbnail, so the link was dropped, and its title had no badge. Placed on the free strip it
+  // gets its own cell, clear of the thumbnail's corner, and is clicked there. A cover that leaves
+  // no strip at least CLICKABLE_STRIP_MIN deep (a modal, a full overlay) still drops it.
+  const CLICKABLE_STRIP_MIN = 8;
+
+  function clickableRect(item) {
+    if (reachableAt(item)) return true;
+    const element = item.element;
+    const document_ = element.ownerDocument;
+    const box = item.rect;
+    const offset = frameOffset(element);
+    const hit = document_.elementFromPoint(box.left + box.width / 2 - offset.x, box.top + box.height / 2 - offset.y);
+    if (!hit?.getBoundingClientRect) return false;
+    const raw = hit.getBoundingClientRect();
+    const cover = { left: raw.left + offset.x, top: raw.top + offset.y, right: raw.right + offset.x, bottom: raw.bottom + offset.y };
+    const spansX = cover.left <= box.left + 1 && cover.right >= box.right - 1;
+    const spansY = cover.top <= box.top + 1 && cover.bottom >= box.bottom - 1;
+    const strips = [];
+    if (spansX && cover.bottom < box.bottom) strips.push([box.left, Math.max(box.top, cover.bottom), box.right, box.bottom]);
+    if (spansX && cover.top > box.top) strips.push([box.left, box.top, box.right, Math.min(box.bottom, cover.top)]);
+    if (spansY && cover.right < box.right) strips.push([Math.max(box.left, cover.right), box.top, box.right, box.bottom]);
+    if (spansY && cover.left > box.left) strips.push([box.left, box.top, Math.min(box.right, cover.left), box.bottom]);
+    const fits = strips
+      .map(([left, top, right, bottom]) => ({ left, top, right, bottom, width: right - left, height: bottom - top, x: left, y: top }))
+      .filter((rect) => rect.width >= CLICKABLE_STRIP_MIN && rect.height >= CLICKABLE_STRIP_MIN
+        && rect.right > 0 && rect.bottom > 0 && rect.left < innerWidth && rect.top < innerHeight)
+      .sort((a, b) => b.width * b.height - a.width * a.height);
+    for (const rect of fits) {
+      if (reachableAt({ element, rect })) return { rect };
+    }
+    return false;
+  }
+
   // Click targets a surface draws itself and so has no element for: the nodes of a graph on a
   // `<canvas>`, the cells of a map. No selector, cursor or hit test can see them, so the page is
   // asked. The contract, in both directions through the DOM because this script runs in an
@@ -2308,7 +2350,7 @@ installPrintShim();
       nativeSurface: isTag(element, "canvas"),
     }), opaqueFrames, (item) => !item.element.matches("video,audio")
       && (!item.element.matches("iframe,frame") || opaqueFrames.has(item.element))
-      && reachableAt(item));
+      && clickableRect(item));
     const targets = dropTiledWrappers(found, opaqueFrames);
     const declared = declaredTargetsByElement(roots);
     const drawn = [...declared.values()].flat().filter(reachableAt);
@@ -3279,7 +3321,7 @@ installPrintShim();
   function hintClickPoint(item) {
     if ((item.mediaControl || item.declared) && item.nativePoint) return topViewportPoint(item.nativePoint);
     const rect = visibleRect(item.element) || item.rect;
-    return topViewportPoint(reachablePoint(item.element, rect));
+    return topViewportPoint(reachablePoint(item.element, rect, item.rect));
   }
 
   // A point inside `rect` where a click reaches `element`: its centre, unless something else now
@@ -3292,16 +3334,21 @@ installPrintShim();
   // there instead; one that is covered everywhere keeps the centre, which is what it did before.
   const REACH_RATIOS = [[.5, .5], [.25, .5], [.75, .5], [.5, .25], [.5, .75],
     [.15, .15], [.85, .15], [.15, .85], [.85, .85]];
-  function reachablePoint(element, rect) {
+  //
+  // `strip` is the part of the box the hint round placed a partly covered target on
+  // (`clickableRect`); it is searched too when none of the box's own probe points reach.
+  function reachablePoint(element, rect, strip) {
     const centre = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     const document_ = element.ownerDocument;
     if (typeof document_?.elementFromPoint !== "function") return centre;
     const offset = frameOffset(element);
-    for (const [rx, ry] of REACH_RATIOS) {
-      const x = Math.max(0, Math.min(innerWidth - 1, rect.left + rect.width * rx));
-      const y = Math.max(0, Math.min(innerHeight - 1, rect.top + rect.height * ry));
-      const hit = document_.elementFromPoint(x - offset.x, y - offset.y);
-      if (hit && (composedSelfOrAncestor(hit, element) || element.contains(hit))) return { x, y };
+    for (const box of strip && strip !== rect ? [rect, strip] : [rect]) {
+      for (const [rx, ry] of REACH_RATIOS) {
+        const x = Math.max(0, Math.min(innerWidth - 1, box.left + box.width * rx));
+        const y = Math.max(0, Math.min(innerHeight - 1, box.top + box.height * ry));
+        const hit = document_.elementFromPoint(x - offset.x, y - offset.y);
+        if (hit && (composedSelfOrAncestor(hit, element) || element.contains(hit))) return { x, y };
+      }
     }
     return centre;
   }

@@ -2850,7 +2850,10 @@ test("hints skip covered targets and the hit-test sweep has a budget", () => {
   const source = fs.readFileSync(path.join(__dirname, "preload.cjs"), "utf8");
   const targets = source.slice(source.indexOf("function interactiveTargets()"),
     source.indexOf("function resourceUrl(value, element)"));
-  assert.match(targets, /&& reachableAt\(item\)\);/);
+  assert.match(targets, /&& clickableRect\(item\)\);/);
+  const clickable = source.slice(source.indexOf("function clickableRect(item)"),
+    source.indexOf("// Click targets a surface draws itself"));
+  assert.match(clickable, /if \(reachableAt\(item\)\) return true;/, "a target whose centre is free is kept as it is");
   const reachable = source.slice(source.indexOf("function reachableAt(item)"),
     source.indexOf("function interactiveTargets()"));
   assert.match(reachable, /composedSelfOrAncestor\(hit, element\) \|\| element\.contains\(hit\)/);
@@ -3194,7 +3197,7 @@ test("badges follow their targets and a pick clicks a point that reaches its tar
 
   const click = source.slice(source.indexOf("function hintClickPoint(item)"),
     source.indexOf("// --- caret reporting ---"));
-  assert.match(click, /return topViewportPoint\(reachablePoint\(item\.element, rect\)\);/);
+  assert.match(click, /return topViewportPoint\(reachablePoint\(item\.element, rect, item\.rect\)\);/);
   assert.match(click, /composedSelfOrAncestor\(hit, element\) \|\| element\.contains\(hit\)/,
     "the same reachability rule the hint pass uses");
   assert.match(click, /elementFromPoint\(x - offset\.x, y - offset\.y\)/,

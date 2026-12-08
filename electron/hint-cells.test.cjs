@@ -72,3 +72,48 @@ test("the hint pass hands its click checks to the dedup instead of filtering aft
   assert.match(targets, /\}\), opaqueFrames, \(item\) => !item\.element\.matches\("video,audio"\)/);
   assert.doesNotMatch(targets, /\}\), opaqueFrames\)\.filter\(/);
 });
+
+// The card's link keeps the strip below the thumbnail — its title and source line — so the title
+// gets its own badge, while a cover over the whole box still drops the target.
+function loadClickable(hits) {
+  const body = slice("  const CLICKABLE_STRIP_MIN = 8;", "  // Click targets a surface draws itself");
+  const factory = new Function("reachableAt", "frameOffset", "innerWidth", "innerHeight",
+    `${body}; return clickableRect;`);
+  const inside = (rect, x, y) => x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+  const at = (x, y) => hits.find((hit) => inside(hit.rect, x, y))?.node || null;
+  const reachableAt = (item) => {
+    const node = at(item.rect.left + item.rect.width / 2, item.rect.top + item.rect.height / 2);
+    return !node || node === item.element || node.within === item.element;
+  };
+  return factory(reachableAt, () => ({ x: 0, y: 0 }), 1000, 800);
+}
+
+test("a link whose centre is under a thumbnail is placed on the strip below it", () => {
+  const link = { name: "card link" };
+  const thumbnailBox = box(84, 343, 204, 192);
+  const thumbnail = { name: "thumbnail", getBoundingClientRect: () => thumbnailBox };
+  const title = { name: "title", within: link };
+  link.ownerDocument = {
+    elementFromPoint: (x, y) => [[thumbnailBox, thumbnail], [box(84, 535, 204, 50), title]]
+      .find(([rect]) => x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom)?.[1] || null,
+  };
+  const clickableRect = loadClickable([
+    { rect: thumbnailBox, node: thumbnail },
+    { rect: box(84, 535, 204, 50), node: title },
+  ]);
+  const placed = clickableRect({ element: link, rect: box(84, 343, 204, 242) });
+  assert.deepEqual([placed.rect.left, placed.rect.top, placed.rect.width, placed.rect.height], [84, 535, 204, 50]);
+  // And the strip's corner is a different cell from the thumbnail's.
+  assert.notEqual(Math.round(placed.rect.top / 4), Math.round(thumbnailBox.top / 4));
+});
+
+test("a target covered everywhere is still dropped, and a free centre keeps the whole box", () => {
+  const button = { name: "button" };
+  const modalBox = box(0, 0, 1000, 800);
+  const modal = { name: "modal", getBoundingClientRect: () => modalBox };
+  button.ownerDocument = { elementFromPoint: () => modal };
+  const covered = loadClickable([{ rect: modalBox, node: modal }]);
+  assert.equal(covered({ element: button, rect: box(100, 100, 80, 30) }), false);
+  const free = loadClickable([]);
+  assert.equal(free({ element: button, rect: box(100, 100, 80, 30) }), true);
+});
