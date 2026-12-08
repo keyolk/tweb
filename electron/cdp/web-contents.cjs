@@ -282,7 +282,10 @@ const TITLE_PROBE = `(() => {
 // / `media-paused` would report it. CDP has no audio state, so the page reports it: a media
 // element playing unmuted with volume, or an AudioContext running. Web Audio is caught by wrapping
 // the constructor, since a running context is otherwise invisible from outside. The mute TWeb
-// applies (`setAudioMuted`) follows the same elements, including ones created after it was set.
+// applies (`setAudioMuted`) follows the same elements, including ones created after it was set,
+// and suspends running AudioContexts. What TWeb muted still counts as audible, as Electron's
+// `isCurrentlyAudible()` stays true under its mute: audio focus (audio-focus.cjs) needs to see that
+// a silenced tab is playing to give it the speakers back when the person goes to it.
 const AUDIO_PROBE = `(() => {
   const media = () => [...document.querySelectorAll("video,audio")];
   const contexts = new Set();
@@ -291,18 +294,28 @@ const AUDIO_PROBE = `(() => {
     const Wrapped = function (...args) {
       const context = new Native(...args);
       contexts.add(context);
-      context.addEventListener("statechange", report);
+      context.addEventListener("statechange", () => { muteContext(context); report(); });
+      muteContext(context);
       return context;
     };
     Wrapped.prototype = Native.prototype;
     Wrapped.__twebWrapped = true;
     try { window.AudioContext = Wrapped; } catch (error) { void error; }
   }
+  // A context running while TWeb's mute is on is suspended and marked, so lifting the mute resumes
+  // only what the mute stopped. The page resuming it itself while muted is suspended again.
+  function muteContext(context) {
+    if (window.__twebMuted && context.state === "running") {
+      context.__twebSuspended = true;
+      context.suspend().catch(() => {});
+    }
+  }
   let last = null;
   function report() {
     const playing = media().some((m) => !m.paused && !m.ended && m.readyState > 2);
-    const audible = media().some((m) => !m.paused && !m.ended && !m.muted && m.volume > 0 && m.readyState > 2)
-      || [...contexts].some((c) => c.state === "running");
+    const audible = media().some((m) => !m.paused && !m.ended && (!m.muted || m.dataset.twebMuted)
+      && m.volume > 0 && m.readyState > 2)
+      || [...contexts].some((c) => c.state === "running" || c.__twebSuspended);
     const state = (playing ? 1 : 0) | (audible ? 2 : 0);
     if (state === last) return;
     last = state;
@@ -317,6 +330,11 @@ const AUDIO_PROBE = `(() => {
       if (window.__twebMuted) { if (!m.muted) { m.dataset.twebMuted = "1"; m.muted = true; } }
       else if (m.dataset.twebMuted) { delete m.dataset.twebMuted; m.muted = false; }
     }
+    for (const context of contexts) {
+      if (window.__twebMuted) muteContext(context);
+      else if (context.__twebSuspended) { delete context.__twebSuspended; context.resume().catch(() => {}); }
+    }
+    report();
   });
   addEventListener("play", (event) => {
     const m = event.target;
