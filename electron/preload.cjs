@@ -1626,6 +1626,10 @@ installPrintShim();
       if (element.matches(controlSelector)) return 2;
       if (element.matches(handlerSelector)) return 1;
     } catch (_) {}
+    // An href-less `<a>` (see `ownsPointerIntent`) is the tab, and the bar around it is the
+    // wrapper sharing the first tab's corner. At rank 0 both tied and the bar kept the cell, so
+    // the first tab's badge clicked the bar's centre: the gap between the second and third tabs.
+    if (isTag(element, "a")) return 1;
     return 0;
   }
 
@@ -1728,7 +1732,16 @@ installPrintShim();
   // the corner of a pointer-styled ad is exactly this. Only consulted on the
   // branch that would otherwise suppress it, so the `*` sweep does not pay for
   // it.
+  //
+  // An `<a>` is a link by tag even without `href`. A JS-wired tab bar is exactly this:
+  // Coupang's product tabs are four `<a data-navbar-value>` with no `href`, the pointer cursor
+  // declared once on the sticky bar, and the click set by React as an `onclick` property. That
+  // property lives in the page's world, and this script runs in an isolated one where
+  // `element.onclick` reads null, so the four tabs looked like inherited-cursor text and folded
+  // into one badge on the bar's corner. Reproduced with a fixture whose tabs get `onclick`
+  // assigned at load: one badge for four tabs, so it is not a timing race.
   function ownsPointerIntent(element) {
+    if (isTag(element, "a")) return true;
     if (element.style?.cursor === "pointer") return true;
     if (element.matches("[aria-label],[aria-labelledby],[title]")) return true;
     const selector = declaredCursorMatcher();
