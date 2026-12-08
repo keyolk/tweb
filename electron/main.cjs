@@ -7016,6 +7016,15 @@ function tabIsLoading(tab) {
   }
 }
 
+function tabAudible(tab) {
+  try {
+    if (tab.isDestroyed()) return false;
+    return typeof tab.webContents.isCurrentlyAudible === "function" && Boolean(tab.webContents.isCurrentlyAudible());
+  } catch (_) {
+    return false;
+  }
+}
+
 function agentTabList() {
   const memory = tabMemoryByTab();
   return {
@@ -7033,6 +7042,9 @@ function agentTabList() {
       // whose processes are not this one's children. See renderer-memory.cjs.
       memoryMb: memory.get(tab)?.mb ?? null,
       sharedRenderer: memory.get(tab)?.shared ?? false,
+      // Whether the tab is making sound now, so `tweb panes` can say which of many panes, and
+      // which tab in it, is playing. A muted tab reports false: it is not what is heard.
+      audible: tabAudible(tab),
     })),
   };
 }
