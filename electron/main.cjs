@@ -149,6 +149,7 @@ const {
   heartbeatOwns,
   HEARTBEAT_MS: AUDIO_HEARTBEAT_MS,
 } = require("./audio-owner.cjs");
+const { settleAudioFocus } = require("./audio-focus.cjs");
 const {
   abandonedClaimFiles,
   claimIsReleasable,
@@ -1742,6 +1743,7 @@ function applyClientListing(clients, placement) {
   const changed = recordVisibility(currentPane(), paneShown(currentPane()));
   if (changed) {
     updatePaintingState();
+    scheduleAudioSettle();
     // Logged unconditionally, not behind `debugLogging`. A pane that goes hidden and does
     // not come back is invisible from the outside — no frames arrive, and every other
     // symptom (a strip of stale image, a dead-looking page) is downstream of this one line.
@@ -1800,6 +1802,7 @@ function applyOuterTmuxChange(previous, next) {
     const changed = recordVisibility(record, paneShown(record));
     if (changed) {
       updatePaintingState();
+      scheduleAudioSettle();
       console.error(`tweb: visibility ${changed.visible ? "visible" : "hidden"} source=outer-tmux`);
     }
     if (record.visible && (moved || changed)) repaintActiveTab();
@@ -4155,14 +4158,17 @@ const audioClaimPath = path.join(runtimeDir(), "audio-owner.json");
 // null while this instance is making noise; otherwise when the silence started.
 let audioSilentSince = Date.now();
 let audioMutedByOther = false;
-// UNRESOLVED for a host serving N panes. The claim is arbitrated through a file so that separate
-// per-pane ENGINES can agree on who owns the speakers, and inside one process these three variables
-// are that agreement for all of its panes at once — so pane A going audible mutes pane B by the same
-// mechanism that mutes another engine. That may even be what a user wants, but it is not a decision
-// this change made, and it needs the claim to distinguish "another process" from "another pane in
-// this process" before it can be one. Left shared, and named as unresolved rather than left to be
-// discovered.
+// The claim file arbitrates between ENGINES (a hosted engine and any per-pane engine beside it);
+// these three variables are this engine's side of it, for all of its panes at once. Between the
+// tabs inside this engine — every pane a host serves — `audioFocus` decides (audio-focus.cjs): the
+// tab the person is looking at that makes sound is the one heard.
 let audioOwnerPane = null;
+// `owner`: the tab holding the speakers; `muted`: tabs silenced for it; `viewed` and `audible`: the
+// tabs that were watched and making sound on the last pass, so arriving at a tab, or one starting to
+// play, can be told apart.
+let audioFocus = { owner: null, muted: new Set(), viewed: new Set(), audible: new Set() };
+// What each tab's indicator was last told, so it is sent only on a change.
+const audioStateSent = new WeakMap();
 let audioTimer = null;
 
 function readAudioClaim() {
@@ -4218,28 +4224,76 @@ function clearAudioClaim() {
   }
 }
 
-function anyTabAudible() {
-  for (const tab of currentWindows().tabs) {
-    if (tab.isDestroyed()) continue;
-    // A muted tab reports itself as not audible, so the instance that gave audio up
-    // would never notice it is still playing. Its own claim state answers instead.
-    if (tab.webContents.audioMuted) continue;
-    if (tab.webContents.isCurrentlyAudible()) return true;
+// Whether a tab would be heard if nothing muted it. Electron keeps `isCurrentlyAudible()` true under
+// `setAudioMuted` (measured on Electron 43), and the Chrome and WebKit probes count the media TWeb
+// muted, so a silenced tab still says it is playing — which is what lets going back to it give it
+// the speakers.
+function tabMakesSound(tab) {
+  try {
+    return !tab.isDestroyed() && Boolean(tab.webContents.isCurrentlyAudible());
+  } catch (_) {
+    return false;
   }
-  return false;
+}
+
+// Every live tab of every pane this engine serves, with the pane it is in and whether the person
+// is looking at it: the active tab of a visible (or floating) pane.
+function audioTabs() {
+  const out = [];
+  forEachPane((record) => {
+    const windows = currentWindows();
+    const shown = record?.visible !== false || Boolean(inputState().floating);
+    for (const tab of windows.tabs) {
+      if (tab.isDestroyed()) continue;
+      out.push({ tab, record, viewed: shown && tab === windows.win, audible: tabMakesSound(tab) });
+    }
+  });
+  return out;
+}
+
+// One audio-focus pass over every tab. `force` is a tab given the speakers by `ga`.
+function settleFocus(tabs, force = null) {
+  const next = settleAudioFocus({
+    entries: tabs.map(({ tab, viewed, audible }) => ({ key: tab, viewed, audible })),
+    ...audioFocus,
+    force,
+  });
+  audioFocus = { owner: next.owner, muted: next.muted, viewed: next.viewed, audible: next.audible };
+  if (next.took && debugLogging) {
+    const taker = tabs.find((entry) => entry.tab === next.took);
+    console.error(`tweb: audio focus to ${taker?.record?.paneId ?? "?"} (${next.muted.size} muted)`);
+  }
+  return next.took;
+}
+
+// Whether this engine is making sound anyone hears, for the claim between engines.
+function anyTabAudible(tabs) {
+  return tabs.some(({ tab, audible }) => audible && !audioFocus.muted.has(tab));
 }
 
 // Mute, never pause: the page keeps playing and keeps its position, so taking audio
-// back is one keypress rather than a re-seek.
-function applyAudioMute(muted) {
-  for (const tab of currentWindows().tabs) {
-    if (!tab.isDestroyed()) tab.webContents.setAudioMuted(muted);
+// back is one keypress rather than a re-seek. Muted when another engine owns the speakers, or when
+// audio focus silenced the tab for the one being watched.
+function applyAudioMute(tabs, mutedByOther) {
+  for (const { tab } of tabs) {
+    const muted = mutedByOther || audioFocus.muted.has(tab);
+    try {
+      if (tab.webContents.audioMuted !== muted) tab.webContents.setAudioMuted(muted);
+    } catch (_) {}
   }
 }
 
-function broadcastAudioState() {
-  for (const tab of currentWindows().tabs) {
-    sendToTabFrames(tab, "tweb-audio-state", { muted: audioMutedByOther, owner: audioOwnerPane });
+function broadcastAudioState(tabs) {
+  const owner = tabs.find((entry) => entry.tab === audioFocus.owner);
+  const ownerName = owner ? `${owner.record?.paneId ?? "another pane"} tab ${owner.record ? windowsFor(owner.record).tabs.indexOf(owner.tab) : "?"}` : null;
+  for (const { tab } of tabs) {
+    const state = audioMutedByOther
+      ? { muted: true, owner: audioOwnerPane }
+      : { muted: audioFocus.muted.has(tab), owner: audioFocus.muted.has(tab) ? ownerName : null };
+    const text = JSON.stringify(state);
+    if (audioStateSent.get(tab) === text) continue;
+    audioStateSent.set(tab, text);
+    sendToTabFrames(tab, "tweb-audio-state", state);
   }
 }
 
@@ -4250,15 +4304,20 @@ function broadcastAudioState() {
  * nudge is best-effort, so a missed one would otherwise leave two panes playing forever;
  * with an unconditional poll, a missed nudge and a crashed owner recover the same way.
  */
-function reconcileAudio({ claiming = false } = {}) {
+function reconcileAudio({ claiming = false, force = null } = {}) {
   const now = Date.now();
-  // A muted tab is not audible by definition, so this only ever reports the noise this
-  // instance is actually allowed to make.
-  const audible = anyTabAudible();
-  // Recorded on the pane so a runtime holding several arbitrates in memory rather than through
-  // the file. The file stays the boundary between *runtimes* — per-pane engines running beside a
-  // host share nothing else — but panes inside one runtime do not need to publish to it and poll.
-  recordAudio(currentPane(), { audible });
+  const tabs = audioTabs();
+  // The watched tab taking the speakers inside this engine takes them from other engines too.
+  if (settleFocus(tabs, force)) claiming = true;
+  // Only the sound this engine is allowed to make: a tab audio focus muted does not count.
+  const audible = anyTabAudible(tabs);
+  for (const record of new Set(tabs.map((entry) => entry.record))) {
+    if (record) {
+      recordAudio(record, {
+        audible: tabs.some((entry) => entry.record === record && entry.audible && !audioFocus.muted.has(entry.tab)),
+      });
+    }
+  }
   if (audible) audioSilentSince = null;
   else if (audioSilentSince === null) audioSilentSince = now;
 
@@ -4294,9 +4353,9 @@ function reconcileAudio({ claiming = false } = {}) {
   const tookOver = decision.mine && !weHoldIt;
   audioMutedByOther = decision.muted;
   audioOwnerPane = decision.owner;
-  applyAudioMute(decision.muted);
+  applyAudioMute(tabs, decision.muted);
+  broadcastAudioState(tabs);
   if (changed) {
-    broadcastAudioState();
     console.error(`tweb: audio ${decision.muted ? "muted" : "free"}`
       + ` (owner ${decision.owner || "none"})`);
   }
@@ -4305,10 +4364,23 @@ function reconcileAudio({ claiming = false } = {}) {
   return decision;
 }
 
-// Take the speakers for this pane, silencing whoever holds them.
+// A settle soon after a tab switch or a pane being shown, outside the handler that noticed it:
+// reconcileAudio walks every pane, and the switch has not finished settling its own state yet.
+let audioSettleTimer = null;
+function scheduleAudioSettle() {
+  if (audioSettleTimer) return;
+  audioSettleTimer = setTimeout(() => {
+    audioSettleTimer = null;
+    reconcileAudio();
+  }, 50);
+  audioSettleTimer.unref?.();
+}
+
+// Take the speakers for this pane's tab on screen, silencing whoever holds them.
 function claimAudio() {
   audioSilentSince = null;
-  return reconcileAudio({ claiming: true });
+  const tab = currentWindows().win;
+  return reconcileAudio({ claiming: true, force: tab && !tab.isDestroyed() ? tab : null });
 }
 
 // Tell the other panes to re-read the claim now rather than on their next tick. Purely a
@@ -5081,6 +5153,8 @@ function activateTab(index) {
   sendTabState();
   scheduleWindowSessionSave();
   if (debugLogging) console.error(`tweb: tab active ${tabLabel(currentWindows().win, normalized)}`);
+  // Going to a tab gives it its sound back (audio-focus.cjs); without this it waited for the poll.
+  scheduleAudioSettle();
 }
 
 function cycleTab(direction) {
@@ -7016,9 +7090,11 @@ function tabIsLoading(tab) {
   }
 }
 
+// What is heard: a muted tab still reports itself audible (see `tabMakesSound`), so the mute is
+// subtracted here or `♪` would stay on a tab TWeb silenced.
 function tabAudible(tab) {
   try {
-    if (tab.isDestroyed()) return false;
+    if (tab.isDestroyed() || tab.webContents.audioMuted) return false;
     return typeof tab.webContents.isCurrentlyAudible === "function" && Boolean(tab.webContents.isCurrentlyAudible());
   } catch (_) {
     return false;
@@ -10305,11 +10381,13 @@ function configureTab(tab, initialZoomFactor = paneZoomFactor()) {
       if (debugLogging) {
         console.error(`tweb: media playing audible=${contents.isCurrentlyAudible()} muted=${contents.audioMuted}`);
       }
-      // reconcileAudio, not claimAudio: a page starting playback is not consent to take
-      // the speakers from a pane that is already using them. Only `m` does that.
+      // reconcileAudio, not claimAudio: a page starting playback is not consent to take the
+      // speakers. Being the tab the person is looking at is (audio-focus.cjs), and `ga` is.
       reconcileAudio();
     }, 250);
   });
+  // Electron says when a tab starts or stops being heard, which is sooner than the next poll.
+  onContents("audio-state-changed", () => reconcileAudio());
   onContents("media-paused", () => {
     if (debugLogging) console.error("tweb: media paused");
     // The release itself is debounced in reconcileAudio; this only makes the pane
