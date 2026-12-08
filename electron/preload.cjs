@@ -2257,6 +2257,36 @@ installPrintShim();
     return true;
   }
 
+  // A wrapper whose own targets tile it has no point of its own left to click. Coupang's product
+  // tab bar is a pointer-styled `<div>` that four tabs cover edge to edge; its top sits 2px above
+  // the tabs', so the corner cells differ, `uniqueVisibleTargets` kept both, and the bar's badge
+  // clicked its centre: the seam between the second and third tabs. Only a bare layout box
+  // (rank 0) is dropped, and only when at least two targets inside it cover nearly all of it, so
+  // a pointer-styled card holding a small "like" button keeps its own badge. Only the outermost
+  // targets inside are counted, so a link and the span inside it are not counted twice.
+  const TILED_WRAPPER_COVERAGE = 0.9;
+
+  function overlapArea(a, b) {
+    const width = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+    const height = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+    return width > 0 && height > 0 ? width * height : 0;
+  }
+
+  function dropTiledWrappers(targets, opaqueFrames) {
+    return targets.filter((item) => {
+      if (targetRank(item.element, opaqueFrames) > 0) return true;
+      const area = (item.rect.right - item.rect.left) * (item.rect.bottom - item.rect.top);
+      if (!(area > 0)) return true;
+      const inside = targets.filter((other) => other.element !== item.element
+        && item.element.contains(other.element));
+      const outermost = inside.filter((other) => !inside.some((outer) => outer !== other
+        && outer.element !== other.element && outer.element.contains(other.element)));
+      if (outermost.length < 2) return true;
+      const covered = outermost.reduce((sum, other) => sum + overlapArea(item.rect, other.rect), 0);
+      return covered < area * TILED_WRAPPER_COVERAGE;
+    });
+  }
+
   function interactiveTargets() {
     forgetDeclaredCursors();
     const roots = collectRoots();
@@ -2268,11 +2298,12 @@ installPrintShim();
       ...dismissNameTargets(roots),
     ];
     const opaqueFrames = new Set(opaqueFrameTargets(roots));
-    const targets = uniqueVisibleTargets(hitTestTargets([...elements, ...opaqueFrames]), (element) => ({
+    const found = uniqueVisibleTargets(hitTestTargets([...elements, ...opaqueFrames]), (element) => ({
       nativeSurface: isTag(element, "canvas"),
     }), opaqueFrames).filter((item) => !item.element.matches("video,audio")
       && (!item.element.matches("iframe,frame") || opaqueFrames.has(item.element))
       && reachableAt(item));
+    const targets = dropTiledWrappers(found, opaqueFrames);
     const declared = declaredTargetsByElement(roots);
     const drawn = [...declared.values()].flat().filter(reachableAt);
     return [...targets.filter((item) => !declared.has(item.element)), ...drawn, ...media.flatMap(mediaControlTargets)]
