@@ -1,0 +1,58 @@
+name: ci
+
+# `make check` on every pull request and every push to main.
+#
+# Until this file, PRs here ran no checks at all, so a merge could only be as good as what
+# was run by hand. Twice (#335, #342) a new electron/*.cjs was required by main.cjs but not
+# embedded in the engine app; the installed hosted engine died at load and every pane went
+# down after the daemon restart. A Rust test already caught it (engine_app.rs,
+# every_local_module_an_embedded_file_requires_is_embedded) but only `bun test` was run.
+# The merge gate counts every check when none is required, so a red run here blocks the merge.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # macOS, where tweb is developed and where the WebKit engine and native input crates
+    # compile for real instead of to stubs.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        # Latest stable, the toolchain this is developed on: rustfmt and clippy differ across
+        # versions, and an older runner image would flag or miss what a local run does not.
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          rustc --version
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ci-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ci-${{ runner.os }}-
+
+      - name: Electron dependencies
+        run: make deps
+
+      - name: make check
+        # fmt-check, clippy -D warnings, bun test, node --check of every embedded module,
+        # then cargo test --workspace.
+        run: make check
