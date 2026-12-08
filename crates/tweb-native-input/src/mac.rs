@@ -21,14 +21,14 @@ use objc2_core_graphics::{
     CGEvent, CGEventSource, CGEventSourceStateID, CGPreflightListenEventAccess,
     CGWindowListCopyWindowInfo, CGWindowListOption,
 };
-use std::collections::BTreeSet;
-use std::sync::{Condvar, Mutex};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 /// Until when (seconds on `now()`'s clock) the engine wants events, as f64 bits. Written by the
@@ -96,7 +96,9 @@ pub fn run() {
     spawn_key_watcher();
     // Whether this process may read the keyboard's state. Without Input Monitoring the key state
     // reads always say "up", so the engine must not trust a release from here and keeps its timers.
-    emit(serde_json::json!({ "ev": "ready", "pid": std::process::id(), "keys": CGPreflightListenEventAccess() }));
+    emit(
+        serde_json::json!({ "ev": "ready", "pid": std::process::id(), "keys": CGPreflightListenEventAccess() }),
+    );
     app.run();
     // Kept alive for the life of the run loop; a dropped monitor stops delivering.
     drop(monitors);
@@ -289,7 +291,9 @@ fn spawn_key_watcher() {
                 let up: Vec<u16> = watched
                     .iter()
                     .copied()
-                    .filter(|&code| !CGEventSource::key_state(CGEventSourceStateID::HIDSystemState, code))
+                    .filter(|&code| {
+                        !CGEventSource::key_state(CGEventSourceStateID::HIDSystemState, code)
+                    })
                     .collect();
                 for code in &up {
                     watched.remove(code);
