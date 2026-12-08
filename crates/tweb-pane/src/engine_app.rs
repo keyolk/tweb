@@ -153,6 +153,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../../electron/audio-owner.cjs"),
     ),
     (
+        "audio-focus.cjs",
+        include_str!("../../../electron/audio-focus.cjs"),
+    ),
+    (
         "orphan-watch.cjs",
         include_str!("../../../electron/orphan-watch.cjs"),
     ),
