@@ -349,6 +349,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../../electron/cdp/engine.cjs"),
     ),
     (
+        "cdp/find-frames.cjs",
+        include_str!("../../../electron/cdp/find-frames.cjs"),
+    ),
+    (
         "cdp/input.cjs",
         include_str!("../../../electron/cdp/input.cjs"),
     ),
@@ -833,24 +837,50 @@ mod tests {
     // The opposite gap: a module main.cjs requires that is not embedded. Tests run from the
     // checkout, where the file exists, so they pass; the installed engine unpacks without it
     // and fails at startup. held-keys.cjs shipped this way in the first build of #234.
+    // Not only main.cjs: cdp/find-frames.cjs, required by cdp/web-contents.cjs, shipped missing in
+    // #335 and the installed engine died at load with every pane down. So every embedded module's
+    // relative requires are resolved against the embedded set.
     #[test]
-    fn every_local_module_main_requires_is_embedded() {
-        let main = FILES
-            .iter()
-            .find(|(name, _)| *name == "main.cjs")
-            .map(|(_, body)| *body)
-            .unwrap();
+    fn every_local_module_an_embedded_file_requires_is_embedded() {
         let embedded: Vec<&str> = FILES.iter().map(|(name, _)| *name).collect();
-        let missing: Vec<String> = main
-            .split("require(\"./")
-            .skip(1)
-            .filter_map(|rest| rest.split('"').next())
-            .filter(|path| !embedded.contains(path))
-            .map(str::to_string)
-            .collect();
+        let mut missing: Vec<String> = Vec::new();
+        for (name, body) in FILES.iter().filter(|(name, _)| name.ends_with(".cjs")) {
+            let dir: Vec<&str> = name
+                .rsplit_once('/')
+                .map(|(d, _)| d.split('/').collect())
+                .unwrap_or_default();
+            for (at, _) in body.match_indices("require(\"") {
+                // A require quoted in a comment is not one.
+                let line_start = body[..at].rfind('\n').map_or(0, |i| i + 1);
+                if body[line_start..at].contains("//") {
+                    continue;
+                }
+                let rest = &body[at + "require(\"".len()..];
+                let Some(spec) = rest.split('"').next() else {
+                    continue;
+                };
+                if !spec.starts_with("./") && !spec.starts_with("../") {
+                    continue;
+                }
+                let mut parts = dir.clone();
+                for segment in spec.split('/') {
+                    match segment {
+                        "." => {}
+                        ".." => {
+                            parts.pop();
+                        }
+                        other => parts.push(other),
+                    }
+                }
+                let resolved = parts.join("/");
+                if !embedded.contains(&resolved.as_str()) {
+                    missing.push(format!("{name} -> {spec}"));
+                }
+            }
+        }
         assert!(
             missing.is_empty(),
-            "required by main.cjs but not embedded: {missing:?}"
+            "required by an embedded module but not embedded: {missing:?}"
         );
     }
 
