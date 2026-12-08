@@ -565,6 +565,7 @@ fn platform_tag() -> Result<String> {
 /// Editing Info.plist leaves the signature as it was: Electron's own build is ad-hoc and
 /// linker-signed with no sealed resources, and `codesign --verify` reports the same before and
 /// after. Best effort: a bundle we cannot write (a read-only install) only keeps its tiles.
+#[cfg(target_os = "macos")]
 pub fn keep_out_of_dock(executable: &Path) {
     let Some(contents) = executable.parent().and_then(Path::parent) else {
         return;
@@ -585,6 +586,8 @@ pub fn keep_out_of_dock(executable: &Path) {
 
 /// `text` with `LSUIElement` set, or `None` when it already has the key or is not the XML plist
 /// shape Electron ships.
+// Called only by the macOS-only keep_out_of_dock, but tested everywhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn with_agent_key(text: &str) -> Option<String> {
     if text.contains("<key>LSUIElement</key>") {
         return None;
