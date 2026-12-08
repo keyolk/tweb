@@ -29,6 +29,7 @@ const { dirtyRect } = require("./damage.cjs");
 const { KeySequencer, toCdpMouse } = require("./input.cjs");
 const { declareCapabilities } = require("../engine-capabilities.cjs");
 const { BINDING_NAME, WORLD_NAME, preloadScript } = require("./preload-bridge.cjs");
+const { FrameFind } = require("./find-frames.cjs");
 
 // The box covering both, either of which may be null.
 function unionRect(a, b) {
@@ -541,7 +542,7 @@ class CdpWebContents extends EventEmitter {
     this.keys = new KeySequencer((params) => this.dispatchKey(params));
     this.keyFlushQueued = false;
     this.capture = { inFlight: 0, dirty: false, lastAt: 0, timer: null, screencast: false };
-    this.findState = null;
+    this.frameFind = new FrameFind(() => this.findFrames(), (result) => this.emit("found-in-page", {}, result));
     // The drag Chrome handed back instead of starting one natively: `Input.dragIntercepted`'s
     // data, kept until the button is released. See `dragInput`.
     this.interceptedDrag = null;
@@ -1918,61 +1919,27 @@ class CdpWebContents extends EventEmitter {
 
   // --- find ------------------------------------------------------------------------------
 
-  // Chrome has no find-in-page over CDP. `window.find` in the main world is the same matcher
-  // the find bar uses, minus the match count, so the count is computed separately over the
-  // document text. `found-in-page` gets the same fields Electron's does.
-  findInPage(text, options = {}) {
-    const requestId = (this.findRequestId = (this.findRequestId || 0) + 1);
-    const query = String(text);
-    const forward = options.forward !== false;
-    const matchCase = Boolean(options.matchCase);
-    const script = `(() => {
-      const query = ${JSON.stringify(query)};
-      const matchCase = ${matchCase};
-      const forward = ${forward};
-      const newSession = ${Boolean(options.findNext)};
-      const body = document.body ? document.body.innerText : "";
-      const haystack = matchCase ? body : body.toLowerCase();
-      const needle = matchCase ? query : query.toLowerCase();
-      let matches = 0;
-      if (needle) for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length)) matches += 1;
-      const state = window.__twebFind || (window.__twebFind = { ordinal: 0 });
-      // Electron's \`findNext\` is true for the request that OPENS a session (find-session.cjs),
-      // not for "the next match". Read the other way round, as it was, every typed letter walked
-      // on from the last match and Enter started again at the top. A new session for the text
-      // already selected (\`n\` after Escape ended the last one) carries on from it, as
-      // Chromium's does; any other starts at the top.
-      if (newSession) {
-        const s = getSelection();
-        const selected = s ? String(s) : "";
-        if ((matchCase ? selected : selected.toLowerCase()) !== needle) {
-          s && s.removeAllRanges();
-          state.ordinal = 0;
-        }
-      }
-      const found = matches > 0 && window.find(query, matchCase, !forward, true, false, false, false);
-      state.ordinal = matches ? ((state.ordinal + (forward ? 1 : -1) - 1 + matches) % matches) + 1 : 0;
-      let rect = { x: 0, y: 0, width: 0, height: 0 };
-      const sel = getSelection();
-      if (found && sel && sel.rangeCount) {
-        const r = sel.getRangeAt(0).getBoundingClientRect();
-        rect = { x: r.x, y: r.y, width: r.width, height: r.height };
-        const node = sel.anchorNode && (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement);
-        node && node.scrollIntoView && node.scrollIntoView({ block: "center", inline: "nearest" });
-      }
-      return { matches, activeMatchOrdinal: found ? state.ordinal : 0, selectionArea: rect };
-    })()`;
-    void this.evaluateIn(this.session.id, this.mainFrame?.mainContextId, script).then((result) => {
-      this.emit("found-in-page", {}, { requestId, finalUpdate: true, ...result });
-    }).catch(() => {
-      this.emit("found-in-page", {}, { requestId, finalUpdate: true, matches: 0, activeMatchOrdinal: 0 });
-    });
-    return requestId;
-  }
+  // Chrome has no find-in-page over CDP, so the engine runs `window.find` in each frame and
+  // keeps the tab's ordinal itself (find-frames.cjs). `found-in-page` gets the same fields
+  // Electron's does.
+  findInPage(text, options = {}) { return this.frameFind.find(text, options); }
 
-  stopFindInPage(action = "clearSelection") {
-    if (action === "keepSelection") return;
-    void this.evaluateIn(this.session.id, this.mainFrame?.mainContextId, "getSelection().removeAllRanges()").catch(() => {});
+  stopFindInPage(action = "clearSelection") { this.frameFind.stop(action); }
+
+  // The frames find walks, in order: the main frame, then each subtree depth first. A frame with
+  // no page context yet (still loading, or its OOPIF session not attached) has nothing to search.
+  findFrames() {
+    const order = [];
+    const visit = (frame) => {
+      if (!frame.detached && frame.mainContextId !== null) {
+        order.push({ key: frame.frameId, evaluate: (code) => this.evaluateIn(frame.sessionId, frame.mainContextId, code) });
+      }
+      for (const child of this.frames.values()) {
+        if (child.parentId === frame.frameId && child !== frame) visit(child);
+      }
+    };
+    if (this.mainFrame) visit(this.mainFrame);
+    return order;
   }
 
   // --- audio -----------------------------------------------------------------------------

@@ -22,6 +22,7 @@
 const { EventEmitter } = require("node:events");
 const { KeySequencer, modifierMask } = require("../cdp/input.cjs");
 const { declareCapabilities } = require("../engine-capabilities.cjs");
+const { FrameFind } = require("../cdp/find-frames.cjs");
 
 let nativeImage = null;
 function setNativeImage(impl) {
@@ -109,6 +110,7 @@ class WebKitWebContents extends EventEmitter {
     this.id = nextContentsId++;
     this.destroyed = false;
     this.mainFrame = new WebKitFrame(this, "main", null, true);
+    this.frameFind = new FrameFind(() => this.findFrames(), (result) => this.emit("found-in-page", {}, result));
     this.frames = new Map();
     this.title = "";
     this.currentUrl = "about:blank";
@@ -553,57 +555,18 @@ class WebKitWebContents extends EventEmitter {
 
   // --- find ------------------------------------------------------------------------------
 
-  // `window.find` in the main world, with the match count computed over the document text — the
-  // approach the Chrome engine takes, and for the same reason: the native find reports no count.
-  findInPage(text, options = {}) {
-    const requestId = (this.findRequestId = (this.findRequestId || 0) + 1);
-    const script = `(() => {
-      const query = ${JSON.stringify(String(text))};
-      const matchCase = ${Boolean(options.matchCase)};
-      const forward = ${options.forward !== false};
-      const newSession = ${Boolean(options.findNext)};
-      const body = document.body ? document.body.innerText : "";
-      const haystack = matchCase ? body : body.toLowerCase();
-      const needle = matchCase ? query : query.toLowerCase();
-      let matches = 0;
-      if (needle) for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length)) matches += 1;
-      const state = window.__twebFind || (window.__twebFind = { ordinal: 0 });
-      // Electron's \`findNext\` is true for the request that OPENS a session (find-session.cjs),
-      // not for "the next match". Read the other way round, as it was, every typed letter walked
-      // on from the last match and Enter started again at the top. A new session for the text
-      // already selected (\`n\` after Escape ended the last one) carries on from it, as
-      // Chromium's does; any other starts at the top.
-      if (newSession) {
-        const s = getSelection();
-        const selected = s ? String(s) : "";
-        if ((matchCase ? selected : selected.toLowerCase()) !== needle) {
-          s && s.removeAllRanges();
-          state.ordinal = 0;
-        }
-      }
-      const found = matches > 0 && window.find(query, matchCase, !forward, true, false, false, false);
-      state.ordinal = matches ? ((state.ordinal + (forward ? 1 : -1) - 1 + matches) % matches) + 1 : 0;
-      let rect = { x: 0, y: 0, width: 0, height: 0 };
-      const sel = getSelection();
-      if (found && sel && sel.rangeCount) {
-        const r = sel.getRangeAt(0).getBoundingClientRect();
-        rect = { x: r.x, y: r.y, width: r.width, height: r.height };
-        const node = sel.anchorNode && (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement);
-        node && node.scrollIntoView && node.scrollIntoView({ block: "center", inline: "nearest" });
-      }
-      return { matches, activeMatchOrdinal: found ? state.ordinal : 0, selectionArea: rect };
-    })()`;
-    void this.executeJavaScript(script).then((result) => {
-      this.emit("found-in-page", {}, { requestId, finalUpdate: true, ...result });
-    }).catch(() => {
-      this.emit("found-in-page", {}, { requestId, finalUpdate: true, matches: 0, activeMatchOrdinal: 0 });
-    });
-    return requestId;
-  }
+  // `window.find` in each frame's page world, with the tab's ordinal kept here — the approach
+  // the Chrome engine takes (cdp/find-frames.cjs), for the same reasons: the native find reports
+  // no count, and run in the main frame alone it never saw an iframe's text.
+  findInPage(text, options = {}) { return this.frameFind.find(text, options); }
 
-  stopFindInPage(action = "clearSelection") {
-    if (action === "keepSelection") return;
-    void this.executeJavaScript("getSelection().removeAllRanges()").catch(() => {});
+  stopFindInPage(action = "clearSelection") { this.frameFind.stop(action); }
+
+  // The main frame first, then the others in the order their preloads announced them. WebKit
+  // gives no frame tree (see the header), so that is the nearest thing to document order.
+  findFrames() {
+    return [this.mainFrame, ...this.childFrames()].filter((frame) => frame && !frame.isDestroyed())
+      .map((frame) => ({ key: frame.key, evaluate: (code) => frame.executeJavaScript(code) }));
   }
 
   // --- audio -----------------------------------------------------------------------------

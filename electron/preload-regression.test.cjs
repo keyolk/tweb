@@ -3436,12 +3436,15 @@ test("Enter and n leave the find highlights on until Escape", () => {
 // Electron's `findNext` opens a session; the Chrome and WebKit engines read it as "continue", so
 // typing walked on from the last match and Enter jumped back to the first.
 test("the Chrome and WebKit engines start over on a new find session, not on a follow-up", () => {
+  // Both engines keep the ordinal in cdp/find-frames.cjs since they walk every frame; the
+  // behaviour is tested in cdp/find-frames.test.cjs. The source shape is pinned here.
+  const shared = fs.readFileSync(path.join(__dirname, "cdp/find-frames.cjs"), "utf8");
+  const run = shared.slice(shared.indexOf("async function runFrameFind("), shared.indexOf("class FrameFind"));
+  assert.match(run, /const ordinal = options\.findNext && !same \? 0 : previous\?\.ordinal \|\| 0;/);
+  assert.doesNotMatch(run, /if \(!findNext\)/);
   for (const file of ["cdp/web-contents.cjs", "webkit/web-contents.cjs"]) {
     const source = fs.readFileSync(path.join(__dirname, file), "utf8");
-    const find = source.slice(source.indexOf("findInPage(text"), source.indexOf("stopFindInPage("));
-    assert.match(find, /const newSession = \$\{Boolean\(options\.findNext\)\};/, file);
-    assert.match(find, /if \(newSession\) \{[\s\S]*?removeAllRanges\(\);[\s\S]*?state\.ordinal = 0;/, file);
-    assert.doesNotMatch(find, /if \(!findNext\)/, file);
+    assert.match(source, /findInPage\(text, options = \{\}\) \{ return this\.frameFind\.find\(text, options\); \}/, file);
   }
 });
 
