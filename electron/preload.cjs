@@ -5979,6 +5979,7 @@ installPrintShim();
   // the selection showed up somewhere else — so scroll and resize redraw it too.
   function drawVisualSelection() {
     if (!visualState) return;
+    placeVisualKeys();
     if (!visualState.selectionMade) {
       updateOutline(visualState.outline, pickedRect());
       return;
@@ -6015,8 +6016,7 @@ installPrintShim();
     if (!visualState?.selectionMade) return;
     const selection = visualSelection();
     if (!selection?.rangeCount) return;
-    if (visualState.caret) setMode("visual", "caret v·h·j·k·l·w·b·e·{·}");
-    else setMode("visual", `text ${selection.toString().length} y·c·o·h·j·k·l·w·b·e`);
+    showVisualKeys(selection.toString().length);
     scrollSelectionIntoView(selection);
     paintVisualHighlight();
     drawVisualSelection();
@@ -6174,6 +6174,7 @@ installPrintShim();
   function cancelVisual(restoreMode = true) {
     if (!visualState) return;
     const hadCaret = Boolean(visualState.caret);
+    hideVisualKeys();
     removeCaretBar();
     clearVisualHighlight();
     visualState.outline.remove();
@@ -6210,8 +6211,7 @@ installPrintShim();
     // highlight) shows, and Enter clicks where the pointer already is.
     if (item.kind === "control") send("native-hover", hintClickPoint(item));
     if (selectionMade) updateVisualSelection();
-    else if (item.kind === "image") setMode("visual", "image ⏎·y…·Y·u·D·t·I");
-    else setMode("visual", `${item.kind} ⏎·y…·Y·u·t·p·I`);
+    else showVisualKeys();
   }
 
   function startVisual() {
@@ -6545,6 +6545,8 @@ installPrintShim();
 
   function startCopyMenu() {
     cancelCopyMenu(false);
+    // The copy menu opens in the corner the visual key panel uses.
+    hideVisualKeys();
     if (!copyMenuBelongsHere()) {
       send("copy-menu-top");
       return;
@@ -6600,6 +6602,7 @@ installPrintShim();
     host.remove();
     noteCopyMenuOwner(false);
     if (restoreMode) setMode(mode || "normal", detail || "");
+    if (restoreMode && visualState) showVisualKeys();
   }
 
   // Runs before every other key handler while the menu is open, so the second key is the menu's
@@ -6707,6 +6710,155 @@ installPrintShim();
       enterInspect(item);
     }
     return true;
+  }
+
+  // --- visual key panel (`v`) ---
+  //
+  // Asked 2026-12-09: the badge listed what a `v` pick could do as bare keys
+  // (`link ⏎·y…·Y·u·t·p·I`, `text 42 y·c·o·h·j·k·l·w·b·e`). That said nothing to anyone who did
+  // not already know the keys, listed keys that do nothing for the pick (`p` on a link, `u` on a
+  // block with no link) and left out ones that work (`0`, `$`). Now a panel in the corner the copy
+  // menu uses names what each key does, and shows only the keys that act on this pick.
+  //
+  // `visualKeyRows` is pure, so visual-keys.test.cjs checks the rows against `handleVisualKey`
+  // and the motions table: a key added there without a row here fails the test.
+  const VISUAL_MOTIONS = [
+    ["h l", "char"], ["j k", "line"], ["w b e", "word"], ["0 $", "line ends"], ["{ }", "paragraph"],
+  ];
+
+  function visualKeyRows({ kind = "", caret = false, pageSelection = false, textSelected = false, chars = 0, url = "", imageURL = "" } = {}) {
+    const actions = [];
+    const add = (key, label) => actions.push({ key, label });
+    if (caret) add("v", "select from here");
+    if (!caret && !pageSelection) add("Enter", "click");
+    if (url) {
+      add("t", "open");
+      add("T", "open in new tab");
+    }
+    if (textSelected && !caret) add("y", "copy selection");
+    else add("y", "copy…");
+    if (!textSelected) add("Y", "copy text");
+    const copyURL = kind === "image" ? imageURL : url;
+    if (copyURL) add("u", "copy URL");
+    if (kind === "image" && imageURL) add("D", "download");
+    if (kind === "editable") add("p", "paste");
+    if (textSelected && !caret) add("o", "swap ends");
+    if (!caret) add("c", textSelected ? "caret at start" : "caret here");
+    if (!pageSelection) add("I", "inspect");
+    add("Escape", "leave");
+    const moving = caret || textSelected;
+    const title = caret ? "caret"
+      : textSelected ? `${chars} char${chars === 1 ? "" : "s"} selected`
+        : `picked ${kind}`;
+    return {
+      title,
+      actions,
+      motionLabel: moving ? (caret ? "move" : "extend") : "",
+      motions: moving ? VISUAL_MOTIONS.map(([key, label]) => ({ key, label })) : [],
+    };
+  }
+
+  const visualKeyName = (key) => (key === "Enter" ? "⏎" : key === "Escape" ? "Esc" : key);
+
+  function currentVisualKeyRows(chars = 0) {
+    const item = visualState;
+    const url = item.kind === "image" ? item.imageURL || item.link?.href || "" : item.link?.href || "";
+    return visualKeyRows({
+      kind: item.kind,
+      caret: Boolean(item.caret),
+      pageSelection: Boolean(item.pageSelection),
+      textSelected: visualTextSelected(),
+      chars,
+      url,
+      imageURL: item.imageURL || "",
+    });
+  }
+
+  let visualKeysHost = null;
+  function showVisualKeys(chars = 0) {
+    if (!visualState) return;
+    const rows = currentVisualKeyRows(chars);
+    // A panel needs room: in a small frame (an ad slot, an embedded widget) it would cover what
+    // was picked, so the badge carries the keys instead, still generated from the same rows.
+    const roomy = innerWidth >= 360 && innerHeight >= 220;
+    setMode("visual", roomy ? rows.title : `${rows.title} ${rows.actions.map((row) => visualKeyName(row.key)).join("·")}`);
+    if (!roomy || copyMenuState) {
+      hideVisualKeys();
+      return;
+    }
+    if (!visualKeysHost) {
+      visualKeysHost = document.createElement("div");
+      visualKeysHost.id = "__tweb_visual_keys__";
+      visualKeysHost.style.cssText = "position:fixed;inset:0;z-index:2147483645;pointer-events:none";
+      visualKeysHost.attachShadow({ mode: "open" });
+    }
+    const shadow = visualKeysHost.shadowRoot;
+    shadow.replaceChildren();
+    const panel = document.createElement("div");
+    // The copy menu's corner, look and font, so the two read as one family. Opaque for the same
+    // reason: page text behind a see-through panel made both unreadable.
+    panel.style.cssText = [
+      "position:fixed", "right:8px", "bottom:24px", "box-sizing:border-box",
+      "max-width:min(440px,calc(100vw - 16px))", "padding:4px 10px 6px", "border:1px solid #5f6368",
+      "border-radius:6px", "background:#202124", "box-shadow:0 4px 16px #000a", "color:#e8eaed",
+      "font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace",
+    ].join(";");
+    const title = document.createElement("div");
+    title.textContent = `visual · ${rows.title}`;
+    title.style.cssText = "padding:0 0 3px;color:#9aa0a6;font:11px/1.4 system-ui,sans-serif";
+    panel.append(title);
+    const grid = (entries) => {
+      const box = document.createElement("div");
+      box.style.cssText = "display:grid;grid-template-columns:repeat(2,max-content minmax(0,max-content));column-gap:8px;row-gap:1px";
+      // Two columns read top to bottom, so related keys stay together (`t` open above `T` open
+      // in new tab). The grid fills by row, so the halves are interleaved.
+      const half = Math.ceil(entries.length / 2);
+      const ordered = [];
+      for (let i = 0; i < half; i += 1) ordered.push(entries[i], ...(entries[half + i] ? [entries[half + i]] : []));
+      for (const entry of ordered) {
+        const key = document.createElement("span");
+        key.textContent = visualKeyName(entry.key);
+        key.style.cssText = "color:#fdd663;font-weight:700;text-align:right;white-space:nowrap";
+        const label = document.createElement("span");
+        label.textContent = entry.label;
+        label.style.cssText = "white-space:nowrap;padding-right:10px";
+        box.append(key, label);
+      }
+      return box;
+    };
+    panel.append(grid(rows.actions));
+    if (rows.motions.length) {
+      const heading = document.createElement("div");
+      heading.textContent = rows.motionLabel;
+      heading.style.cssText = "padding:4px 0 1px;color:#9aa0a6;font:11px/1.4 system-ui,sans-serif";
+      panel.append(heading, grid(rows.motions));
+    }
+    shadow.append(panel);
+    if (!visualKeysHost.isConnected) document.documentElement.append(visualKeysHost);
+    placeVisualKeys();
+  }
+
+  // Bottom-right unless what is picked is there; then top-right, so the panel never covers the
+  // selection it describes.
+  function placeVisualKeys() {
+    const panel = visualKeysHost?.isConnected && visualKeysHost.shadowRoot.firstElementChild;
+    if (!panel || !visualState) return;
+    panel.style.top = "";
+    panel.style.bottom = "24px";
+    const selection = visualState.selectionMade ? visualSelection() : null;
+    const target = selection?.rangeCount ? selection.getRangeAt(0).getBoundingClientRect() : pickedRect();
+    if (!target || visualState.pageSelection) return;
+    const box = panel.getBoundingClientRect();
+    const overlaps = target.left < box.right && target.left + target.width > box.left
+      && target.top < box.bottom && target.top + target.height > box.top;
+    if (overlaps) {
+      panel.style.bottom = "";
+      panel.style.top = "8px";
+    }
+  }
+
+  function hideVisualKeys() {
+    visualKeysHost?.remove();
   }
 
   // A real, non-empty text selection — what Vimium's visual keys act on — as opposed to a pick of

@@ -47,6 +47,9 @@ function harness({ visual = null, selection = "", active = null, counts = {}, to
     let copyMenuState = null;
     const topFrame = env.top;
     const noteCopyMenuOwner = (open) => env.owner.push(open);
+    // The visual key panel shares the copy menu's corner; its own tests are in visual-keys.test.cjs.
+    const hideVisualKeys = () => {};
+    const showVisualKeys = () => {};
     let pendingRoundKind = "hints";
     let pendingHintTargets = null;
     let pendingCopyTarget = null;
