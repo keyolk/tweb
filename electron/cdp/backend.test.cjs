@@ -186,6 +186,10 @@ test("an Electron pane starts no page engine until a tab asks for one", async ()
   assert.strictEqual(backend.kindOf(second), "chrome");
   assert.strictEqual(backend.BrowserWindow.fromWebContents(second.webContents), second);
   assert.deepStrictEqual(backend.startedKinds(), ["electron", "chrome"]);
+  // Contents no engine owns (a closed tab, a sender-less IPC) are not Electron's to look up: its
+  // native lookup throws on them, which dropped the page's shortcut with a TypeError in the log.
+  assert.strictEqual(backend.BrowserWindow.fromWebContents({}), null);
+  assert.strictEqual(backend.BrowserWindow.fromWebContents(null), null);
   // A popup Chrome made for an opener is Chrome's, though it never came through the facade.
   const popup = chrome.createWindow({});
   assert.strictEqual(backend.kindOf(popup), "chrome");
