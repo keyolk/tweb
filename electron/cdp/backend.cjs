@@ -178,6 +178,10 @@ function createBackend(electron, { env = process.env, debug = false, makeEngine 
       const window = engine.fromWebContents(contents);
       if (window) return window;
     }
+    // Electron's own lookup throws (`getOwnerBrowserWindow is not a function`) for anything that is
+    // not a real WebContents. A closed engine tab's contents, or an IPC from a page with no sender,
+    // is that: no window to find, so the handler gets null and ignores the message.
+    if (!contents || typeof contents.getOwnerBrowserWindow !== "function") return null;
     return ElectronWindow.fromWebContents(contents);
   };
   BrowserWindow.getAllWindows = () => [
