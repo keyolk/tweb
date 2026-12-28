@@ -1746,9 +1746,8 @@ class CdpWebContents extends EventEmitter {
     capture.expedite = false;
     capture.failures = (capture.failures || 0) + 1;
     capture.retryAt = Date.now() + captureRetryDelay(capture.failures);
-    if (this.engine.debug && !this.destroyed) {
-      console.error(`tweb: capture failed ${error.message} (attempt ${capture.failures})`);
-    }
+    // The same text each time, so log-collapse.cjs can fold a run of them into one count.
+    if (this.engine.debug && !this.destroyed) console.error(`tweb: capture failed ${error.message}`);
   }
 
   // The `clip` a capture is taken with: the region (the visible viewport when none is given) at the
