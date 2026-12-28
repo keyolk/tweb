@@ -38,6 +38,11 @@ pub struct Supervisor {
     started_at: Instant,
 }
 
+/// How long a stopping daemon gives its engine to quit on SIGTERM before it is killed. The engine's
+/// own quit path waits up to 3s for its page backend (main.cjs `before-quit`), so a healthy engine
+/// is done well inside this; only one that cannot run its quit at all meets the kill.
+const ENGINE_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Set by `tweb daemon restart` on the `serve` it spawns; see `Supervisor::pinned_engine`.
 pub const PINNED_ENGINE_EXECUTABLE: &str = "TWEBD_ENGINE_EXECUTABLE";
 pub const PINNED_ENGINE_APP_DIR: &str = "TWEBD_ENGINE_APP_DIR";
@@ -114,6 +119,14 @@ impl Supervisor {
         };
         *slot = Some(engine.clone());
         engine
+    }
+
+    /// Stops the hosted engine, if there is one, within `grace` plus the time to reap it.
+    pub async fn stop_engine(&self, grace: std::time::Duration) {
+        let engine = self.engine.lock().clone();
+        if let Some(engine) = engine {
+            engine.shutdown(grace).await;
+        }
     }
 
     fn engine_state(&self) -> String {
@@ -588,6 +601,11 @@ pub async fn serve(daemon: BoundDaemon) -> Result<()> {
             }
         }
     }
+
+    // The engine goes before the lock does. Left to its own orphan watchdog, an engine stuck in a
+    // busy loop outlived this daemon by thirteen days (2026-12-28), and a next daemon that starts
+    // its own engine while the old one lives puts two engines on one Chrome profile.
+    supervisor.stop_engine(ENGINE_STOP_GRACE).await;
 
     // Unlink before releasing the lock so the next daemon finds a clean directory. A failure here
     // is survivable — the next daemon's takeover path handles a leftover socket.

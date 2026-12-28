@@ -161,6 +161,14 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../../electron/orphan-watch.cjs"),
     ),
     (
+        "orphan-reaper.cjs",
+        include_str!("../../../electron/orphan-reaper.cjs"),
+    ),
+    (
+        "log-collapse.cjs",
+        include_str!("../../../electron/log-collapse.cjs"),
+    ),
+    (
         "surface-policy.cjs",
         include_str!("../../../electron/surface-policy.cjs"),
     ),

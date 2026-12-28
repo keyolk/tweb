@@ -60,6 +60,17 @@ function clampRect(rect, size) {
 let nextContentsId = 1000;
 
 const CAPTURE_TIMEOUT_MS = 1000;
+// A capture that failed is asked again after this, doubling per consecutive failure up to the cap.
+// Never sooner: a failure that answers without I/O (a send on a closed link rejects at once) retried
+// at once is a chain of microtasks, and that chain starved the whole engine — see `captureFailed`.
+const CAPTURE_RETRY_BASE_MS = 100;
+const CAPTURE_RETRY_MAX_MS = 5000;
+
+/** The wait before retry number `failures` (1-based) of a capture that keeps failing. */
+function captureRetryDelay(failures) {
+  const n = Math.max(1, Number(failures) || 1);
+  return Math.min(CAPTURE_RETRY_MAX_MS, CAPTURE_RETRY_BASE_MS * 2 ** Math.min(n - 1, 16));
+}
 const INPUT_SCALE_RECHECK_MS = 3000;
 // Quiet time after the last screencast frame before a device-pixel capture sharpens the picture.
 const SETTLE_MS = 150;
@@ -1592,9 +1603,16 @@ class CdpWebContents extends EventEmitter {
   }
 
   requestCapture() {
-    if (this.destroyed || !this.painting) return;
+    if (this.destroyed || !this.painting || this.linkClosed()) return;
     this.capture.dirty = true;
     this.pumpCapture();
+  }
+
+  // Whether this tab's link to Chrome is gone for good: the browser connection closed, or the
+  // target's session was detached. Nothing sent on it can succeed again — it is the engine that
+  // recovers (`"disconnected"` → backend `forgetEngine` → main.cjs `rebuildLostTabs`), on a new tab.
+  linkClosed() {
+    return Boolean(this.connection?.closed || this.session?.detached);
   }
 
   // One capture at a time. With two in flight the second one sometimes came back as the CSS-pixel
@@ -1606,8 +1624,15 @@ class CdpWebContents extends EventEmitter {
   pumpCapture() {
     const capture = this.capture;
     if (!capture.dirty || capture.timer || capture.inFlight >= 1 || this.destroyed || !this.painting) return;
+    if (this.linkClosed()) {
+      capture.dirty = false;
+      return;
+    }
     const interval = 1000 / Math.max(1, this.frameRate);
-    const wait = capture.expedite ? 0 : capture.lastAt + interval - Date.now();
+    // A retry waits out its backoff even when expedited: `captureFailed` clears the expedite, and
+    // an invalidate arriving meanwhile must not turn the retry back into an immediate one.
+    const wait = Math.max(capture.expedite ? 0 : capture.lastAt + interval - Date.now(),
+      (capture.retryAt || 0) - Date.now());
     if (wait > 0) {
       capture.timer = setTimeout(() => {
         capture.timer = null;
@@ -1648,14 +1673,13 @@ class CdpWebContents extends EventEmitter {
         deadline,
       ]);
     } catch (error) {
-      // Timed out or failed: whatever changed is still unpainted.
-      this.capture.dirty = true;
-      if (PROFILE) this.captureTimeouts = (this.captureTimeouts || 0) + 1;
-      if (this.engine.debug && !this.destroyed) console.error(`tweb: capture failed ${error.message}`);
+      this.captureFailed(error);
       return;
     } finally {
       clearTimeout(timer);
     }
+    this.capture.failures = 0;
+    this.capture.retryAt = 0;
     if (this.destroyed || !nativeImage) return;
     // The screencast drew something newer while this was being taken, and the settle timer will
     // ask again once it stops. Only a frame that was DRAWN makes this one stale: a CSS-size frame
@@ -1692,6 +1716,39 @@ class CdpWebContents extends EventEmitter {
     this.capture.forceNext = false;
     this.capture.expedite = false;
     this.emit("paint", {}, dirty ? clampRect(dirty, size) : whole, image);
+  }
+
+  // A capture that failed. Two kinds, and neither may be retried at once.
+  //
+  // On a closed link nothing will ever answer, so the pump stops: measured on 2026-12-28, a hosted
+  // engine whose CDP socket had closed asked again for thirteen days at ~98% CPU and wrote 12.7GB of
+  // `capture failed ... CDP connection closed`. A send on a closed connection rejects without I/O, so
+  // with `expedite` set the retry was fail → finally → pump → fail, all microtasks: no timer ran, so
+  // the orphan watchdog never fired; no signal was handled, so SIGTERM did nothing; and the tab
+  // rebuild the lost link had started never got its turn, so new panes never got a page.
+  //
+  // Anything else (a timeout, a target that refused one screenshot) is still unpainted and retried,
+  // but on a timer that doubles per consecutive failure, and with the expedite dropped: an expedited
+  // frame that cannot be taken is not worth spinning on.
+  captureFailed(error) {
+    const capture = this.capture;
+    if (PROFILE) this.captureTimeouts = (this.captureTimeouts || 0) + 1;
+    if (this.linkClosed()) {
+      capture.dirty = false;
+      capture.expedite = false;
+      if (!capture.linkLostLogged && !this.destroyed) {
+        capture.linkLostLogged = true;
+        console.error(`tweb: capture stopped, the CDP link is closed (${error.message})`);
+      }
+      return;
+    }
+    capture.dirty = true;
+    capture.expedite = false;
+    capture.failures = (capture.failures || 0) + 1;
+    capture.retryAt = Date.now() + captureRetryDelay(capture.failures);
+    if (this.engine.debug && !this.destroyed) {
+      console.error(`tweb: capture failed ${error.message} (attempt ${capture.failures})`);
+    }
   }
 
   // The `clip` a capture is taken with: the region (the visible viewport when none is given) at the
@@ -2055,6 +2112,7 @@ function scaleMouse(event, zoom) {
 }
 
 module.exports = {
+  captureRetryDelay,
   hiddenWindowState,
   isViewportFrame,
   fitNearFrame,

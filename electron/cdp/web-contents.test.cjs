@@ -868,3 +868,108 @@ test("with no drag intercepted, mouse input is sent unchanged", async () => {
   for (const event of events) await created.sendInput("Input.dispatchMouseEvent", event);
   assert.deepStrictEqual(sent, events.map((event) => ["Input.dispatchMouseEvent", event]));
 });
+
+// --- a capture on a dead link ------------------------------------------------------------------
+//
+// 2026-12-28: a hosted engine's CDP socket closed, and the capture pump asked again at once for
+// thirteen days — ~98% CPU, a 12.7GB log of `capture failed Page.captureScreenshot: CDP connection
+// closed`. A send on a closed connection rejects without any I/O, so with `expedite` set (a frame
+// announced but never drawn) fail → finally → pump → fail was a chain of microtasks that never
+// yielded: no timer ran (the orphan watchdog), no signal was handled (SIGTERM), and the rebuild that
+// `engine "disconnected"` starts never got its turn. These use the real CdpConnection so the
+// rejection is exactly the one Chrome's socket closing produces.
+const { CdpConnection } = require("./connection.cjs");
+
+class FakeSocket extends EventTarget {
+  send() {}
+  close() { this.dispatchEvent(new Event("close")); }
+}
+
+// A tab on a real connection over a socket that never answers, with every send counted. The count
+// is capped so a regression fails the test instead of hanging the runner.
+function linkedContents({ cap = 100_000 } = {}) {
+  const socket = new FakeSocket();
+  const connection = new CdpConnection(socket);
+  const engine = { connection, windowFor: () => null, debug: false };
+  const created = new CdpWebContents(engine, "T", connection.session("S"));
+  created.painting = true;
+  const sends = { count: 0 };
+  const send = connection.send.bind(connection);
+  connection.send = (...args) => {
+    sends.count += 1;
+    if (sends.count >= cap) created.destroyed = true;
+    return send(...args);
+  };
+  return { created, connection, socket, sends };
+}
+
+test("a closed CDP link stops the capture pump instead of retrying it in a microtask loop", async () => {
+  const { created, socket, sends } = linkedContents();
+  created.capture.expedite = true;
+  created.requestCapture();
+  socket.close();
+  // A timer queued now must run before the pump has spun: that is the event loop still breathing.
+  const atTimer = await new Promise((resolve) => setTimeout(() => resolve(sends.count), 0));
+  assert.ok(atTimer <= 2, `the event loop was starved: ${atTimer} sends before a 0ms timer ran`);
+  await wait(100);
+  assert.ok(sends.count <= 2, `captures kept being asked of a closed link: ${sends.count}`);
+  // A later request (an invalidate, a screencast signal) does not restart it either.
+  created.requestCapture();
+  await wait(20);
+  assert.ok(sends.count <= 2, `a request restarted captures on a closed link: ${sends.count}`);
+  assert.strictEqual(created.capture.dirty, false);
+});
+
+// The recovery is not new code: the connection's "close" makes the engine report "disconnected",
+// and backend.cjs's `forgetEngine` → main.cjs's `rebuildLostTabs` rebuild the tab on a fresh engine
+// (backend.test.cjs covers that wiring). What this checks is that the recovery gets to run at all
+// while a capture was pending — it needs timers and I/O, which the microtask loop starved.
+test("the rebuild the closed link starts gets its turn while a capture was pending", async () => {
+  const { created, connection, socket, sends } = linkedContents();
+  let rebuiltAfter = null;
+  connection.on("close", () => setTimeout(() => { rebuiltAfter = sends.count; }, 0));
+  created.capture.expedite = true;
+  created.requestCapture();
+  socket.close();
+  await wait(50);
+  assert.notStrictEqual(rebuiltAfter, null, "the rebuild never ran");
+  assert.ok(rebuiltAfter <= 2, `the rebuild waited out ${rebuiltAfter} failed captures`);
+});
+
+// A failure that is not a dead link (a timeout, a target that refused one screenshot) is retried,
+// but backed off: the next try is a timer, never a microtask, and the gap grows while it keeps failing.
+test("repeated capture failures back off on a timer, and a success resets the backoff", async () => {
+  const { created } = contents();
+  created.painting = true;
+  let fail = true;
+  const asked = [];
+  created.captureClip = async () => ({});
+  created.session.send = (method) => {
+    if (method !== "Page.captureScreenshot") return Promise.resolve({});
+    asked.push(Date.now());
+    // Capped, so a regression fails here rather than spinning the runner forever.
+    if (asked.length >= 1000) created.destroyed = true;
+    if (fail) return Promise.reject(new Error("Page.captureScreenshot: Internal error"));
+    // Answered. Destroyed on the way back so the test needs no decoder; the count is reset before
+    // the destroyed check, which is what this asserts.
+    created.destroyed = true;
+    return Promise.resolve({ data: "" });
+  };
+  created.capture.expedite = true;
+  created.requestCapture();
+  // Even expedited, the second try waits: a failure clears the expedite and arms the timer.
+  const atTimer = await new Promise((resolve) => setTimeout(() => resolve(asked.length), 0));
+  assert.strictEqual(atTimer, 1, `a failed capture was retried before a 0ms timer ran (${asked.length} tries)`);
+  assert.ok(created.capture.timer, "the retry is armed on a timer");
+  await wait(700);
+  assert.ok(asked.length >= 3 && asked.length <= 6, `expected a few backed-off retries in 700ms, got ${asked.length}`);
+  const gaps = asked.slice(1).map((at, i) => at - asked[i]);
+  for (let i = 1; i < gaps.length; i += 1) {
+    assert.ok(gaps[i] >= gaps[i - 1] - 5, `the backoff shrank: ${gaps.join(",")}`);
+  }
+  assert.ok(created.capture.failures >= 3);
+  // The page answers again: the count is cleared, so a later bad frame is retried promptly.
+  fail = false;
+  await wait(800);
+  assert.strictEqual(created.capture.failures, 0);
+});

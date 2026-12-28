@@ -11,11 +11,16 @@
 //!   pane is told `engine_lost`, and the engine is restarted if the crash budget allows. Past the
 //!   budget the daemon reports `engine_unavailable` and every frontend spawns its own engine — a
 //!   pane never ends up dead because the shared runtime is.
+//! - *`twebd` stops.* It stops the engine on its way out ([`EngineHost::shutdown`]): SIGTERM, then
+//!   SIGKILL after a grace, because an engine stuck in a busy loop never handles SIGTERM.
 //! - *`twebd` dies with the engine alive.* The engine must not outlive its supervisor. An orphaned
 //!   engine keeps painting into panes that have moved on — the four-hour stale-page bug
 //!   `electron/orphan-watch.cjs` exists for. `TWEB_SUPERVISOR_PID` is passed so the engine's
-//!   existing orphan watchdog reaps it on exactly the same rule it already applies to a dead
-//!   frontend. The frontends see their socket close and fall back to spawning their own engines.
+//!   orphan watchdog reaps it on exactly the same rule it already applies to a dead frontend. The
+//!   watchdog runs on a worker thread (`electron/orphan-reaper.cjs`) and kills the engine if its
+//!   quit does not happen within a grace, so a busy main thread cannot keep it alive (2026-12-28:
+//!   one survived thirteen days at ppid 1). The frontends see their socket close and fall back to
+//!   spawning their own engines.
 //! - *A frontend dies.* Its connection closes, the registration is reaped (`server::reap_connection`)
 //!   and the pane is closed on the engine. The other panes are untouched.
 
@@ -214,6 +219,17 @@ struct HostState {
     stdin: Option<UnboundedSender<String>>,
     sinks: HashMap<PaneKey, PaneSink>,
     recent_starts_ms: Vec<u64>,
+    /// Asks the running engine's `watch_exit` to stop it. `None` when no engine is running.
+    stop: Option<tokio::sync::oneshot::Sender<StopRequest>>,
+    /// Set by [`EngineHost::shutdown`]; no engine is started after it.
+    shut_down: bool,
+}
+
+/// A stop handed to the task that owns the engine's `Child`; see [`EngineHost::shutdown`].
+struct StopRequest {
+    grace: std::time::Duration,
+    /// Answered once the process has been reaped.
+    done: tokio::sync::oneshot::Sender<()>,
 }
 
 /// Everything needed to start the engine, resolved once so a failure is reported at `host` time
@@ -240,6 +256,8 @@ impl EngineHost {
                 stdin: None,
                 sinks: HashMap::new(),
                 recent_starts_ms: Vec::new(),
+                stop: None,
+                shut_down: false,
             }),
             starting: tokio::sync::Mutex::new(()),
         }
@@ -288,6 +306,45 @@ impl EngineHost {
             .keys()
             .find(|hosted| hosted.pane == key.pane && hosted.tmux_server != key.tmux_server)
             .cloned()
+    }
+
+    /// Stops the engine, if one is running, and returns once it is gone.
+    ///
+    /// SIGTERM first, so an engine that can still quit runs its own teardown (which takes each
+    /// pane's image off its terminal); SIGKILL once `grace` has passed. The kill is what makes the
+    /// stop bounded: on 2026-12-28 an engine stuck in a busy loop ignored SIGTERM — Electron turns it
+    /// into a task for the main thread, which never got a turn — and outlived the daemon that started
+    /// it by thirteen days. Before this the daemon did not stop its engine at all and relied on the
+    /// engine's orphan watchdog, which ran on that same starved thread.
+    ///
+    /// The signals are sent by the task that owns the `Child` (`watch_exit`), not here: only that
+    /// task knows the pid has not been reaped yet, so a stop can never signal a reused pid.
+    ///
+    /// A host that has been shut down starts nothing again: the daemon is on its way out, and an
+    /// engine a late `open` started now would be left behind by the very exit this stop is for.
+    /// Taken under the start lock, so a start already in flight finishes and is then stopped.
+    pub async fn shutdown(&self, grace: std::time::Duration) {
+        let _starting = self.starting.lock().await;
+        let stop = {
+            let mut inner = self.inner.lock();
+            inner.shut_down = true;
+            inner.stop.take()
+        };
+        let Some(stop) = stop else {
+            return;
+        };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if stop
+            .send(StopRequest {
+                grace,
+                done: done_tx,
+            })
+            .is_err()
+        {
+            // The engine exited on its own in the meantime; `watch_exit` has already run.
+            return;
+        }
+        let _ = done_rx.await;
     }
 
     pub fn can_host(&self) -> bool {
@@ -347,6 +404,9 @@ impl EngineHost {
             let mut inner = self.inner.lock();
             if let EngineState::Unavailable { reason } = &inner.state {
                 return Err(reason.clone());
+            }
+            if inner.shut_down {
+                return Err("the daemon is stopping".to_string());
             }
             if inner.stdin.is_none() {
                 inner.recent_starts_ms = prune_starts(&inner.recent_starts_ms, now_ms);
@@ -489,16 +549,18 @@ impl EngineHost {
         }
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         {
             let mut inner = self.inner.lock();
             inner.state = EngineState::Running { pid };
             inner.stdin = Some(tx);
+            inner.stop = Some(stop_tx);
         }
         if let Some(stdin) = stdin {
             tokio::spawn(pump_stdin(stdin, rx));
         }
         tokio::spawn(self.clone().pump_stdout(lines));
-        tokio::spawn(self.watch_exit(child));
+        tokio::spawn(self.watch_exit(child, stop_rx));
         Ok(())
     }
 
@@ -541,8 +603,20 @@ impl EngineHost {
         let _ = sink.send(event);
     }
 
-    async fn watch_exit(self: Arc<Self>, mut child: Child) {
-        let status = child.wait().await;
+    async fn watch_exit(
+        self: Arc<Self>,
+        mut child: Child,
+        mut stop: tokio::sync::oneshot::Receiver<StopRequest>,
+    ) {
+        let mut done = None;
+        let status = tokio::select! {
+            status = child.wait() => status,
+            // A dropped sender (the host itself dropped) is not a stop: keep waiting on the child.
+            Ok(request) = &mut stop => {
+                done = Some(request.done);
+                stop_child(&mut child, request.grace).await
+            }
+        };
         let reason = match &status {
             Ok(status) => format!("engine exited: {status}"),
             Err(err) => format!("engine wait failed: {err}"),
@@ -551,6 +625,7 @@ impl EngineHost {
         let sinks: Vec<PaneSink> = {
             let mut inner = self.inner.lock();
             inner.stdin = None;
+            inner.stop = None;
             inner.state = EngineState::Stopped;
             // Every hosted pane loses its page at once. Dropping the routing table here — rather
             // than waiting for each frontend to detach — is what makes a subsequent `host` from
@@ -563,7 +638,36 @@ impl EngineHost {
                 reason: reason.clone(),
             });
         }
+        if let Some(done) = done {
+            let _ = done.send(());
+        }
     }
+}
+
+/// SIGTERM, then SIGKILL once `grace` has passed; returns the reaped status.
+///
+/// Called only by the task that owns `child`, before it has been waited on, so `child.id()` is still
+/// this process and not a reused pid.
+async fn stop_child(
+    child: &mut Child,
+    grace: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+        // SAFETY: `pid` is our own unreaped child (see above); SIGTERM has no memory effects here.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    if let Ok(status) = tokio::time::timeout(grace, child.wait()).await {
+        return status;
+    }
+    tracing::warn!(
+        grace_ms = grace.as_millis() as u64,
+        "hosted engine ignored SIGTERM; killing it"
+    );
+    // `kill` sends SIGKILL and reaps.
+    child.kill().await?;
+    child.wait().await
 }
 
 async fn pump_stdin(mut stdin: tokio::process::ChildStdin, mut rx: UnboundedReceiver<String>) {
@@ -1293,5 +1397,113 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         assert!(host.register(&key(), tx).is_none(), "no engine, no stdin");
         assert_eq!(host.hosted_pane_count(), 0, "and no pane left routed");
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        // SAFETY: signal 0 only checks that the pid exists; nothing is delivered.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    async fn running_pid(host: &Arc<EngineHost>) -> u32 {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        host.open(key(), tx, &open_request(), 0)
+            .await
+            .expect("a ready engine hosts");
+        match host.state() {
+            EngineState::Running { pid } => pid,
+            other => panic!("expected a running engine, got {other}"),
+        }
+    }
+
+    // 2026-12-28. A hosted engine stuck in a busy loop ignored SIGTERM (Electron turns it into a
+    // task for the main thread, which never got a turn) and outlived the daemon that started it:
+    // it was found at ppid 1, thirteen days later, and only SIGKILL ended it. A daemon that stops
+    // must not leave its engine behind, however busy the engine is. The stand-in ignores SIGTERM,
+    // spins, and never reads its stdin — the worst engine a stop can meet.
+    #[tokio::test]
+    async fn a_stopping_daemon_ends_an_engine_that_ignores_sigterm_within_the_grace() {
+        let launcher = fake_engine(
+            "deaf",
+            &format!(
+                "#!/bin/sh\ntrap '' TERM\necho 'READY {}'\nwhile :; do :; done\n",
+                crate::protocol::PROTOCOL_VERSION
+            ),
+        );
+        let host = Arc::new(EngineHost::new(launcher));
+        let pid = running_pid(&host).await;
+        assert!(pid_alive(pid));
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            host.shutdown(std::time::Duration::from_millis(300)),
+        )
+        .await
+        .expect("the stop is bounded");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the stop took {:?}",
+            started.elapsed()
+        );
+        assert!(!pid_alive(pid), "engine pid {pid} outlived the stop");
+        assert!(matches!(host.state(), EngineState::Stopped));
+    }
+
+    // The kill is the backstop, not the request: an engine that can still quit gets SIGTERM and
+    // quits through its own teardown, which is what takes its images off the terminals.
+    #[tokio::test]
+    async fn a_stop_asks_with_sigterm_first() {
+        let marker = tempdir().join("term-seen");
+        let launcher = fake_engine(
+            "polite",
+            &format!(
+                "#!/bin/sh\ntrap 'echo term > {}; exit 0' TERM\necho 'READY {}'\nwhile :; do sleep 0.05; done\n",
+                marker.display(),
+                crate::protocol::PROTOCOL_VERSION
+            ),
+        );
+        let host = Arc::new(EngineHost::new(launcher));
+        let pid = running_pid(&host).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            host.shutdown(std::time::Duration::from_secs(3)),
+        )
+        .await
+        .expect("the stop is bounded");
+        assert!(!pid_alive(pid));
+        assert!(marker.exists(), "the engine was never asked with SIGTERM");
+    }
+
+    // A pane that asks after the stop (its connection outlived the accept loop) must not start an
+    // engine the exiting daemon would then leave behind.
+    #[tokio::test]
+    async fn a_host_that_was_shut_down_starts_no_engine() {
+        let launcher = fake_engine(
+            "after-stop",
+            &format!(
+                "#!/bin/sh\necho 'READY {}'\nwhile IFS= read -r line; do :; done\n",
+                crate::protocol::PROTOCOL_VERSION
+            ),
+        );
+        let host = Arc::new(EngineHost::new(launcher));
+        host.shutdown(std::time::Duration::from_secs(1)).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let error = host
+            .open(key(), tx, &open_request(), 0)
+            .await
+            .expect_err("a stopped host starts nothing");
+        assert!(error.contains("stopping"), "{error}");
+        assert!(!matches!(host.state(), EngineState::Running { .. }));
+    }
+
+    #[tokio::test]
+    async fn stopping_a_host_with_no_engine_returns_at_once() {
+        let host = EngineHost::new(fake_engine("never", "#!/bin/sh\n"));
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            host.shutdown(std::time::Duration::from_secs(5)),
+        )
+        .await
+        .expect("nothing to wait for");
     }
 }

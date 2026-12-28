@@ -40,6 +40,8 @@ const {
 const { execFile, execFileSync, spawn } = require("node:child_process");
 const { Worker } = require("node:worker_threads");
 const { AsyncLocalStorage } = require("node:async_hooks");
+// console.error's own formatting, applied before a line is compared with the one before it.
+const { format: formatLogLine } = require("node:util");
 const net = require("node:net");
 const { hangulKeys } = require("./hangul-keys.cjs");
 const { TEXT_MODES, focusHookCommands, keysAreText } = require("./input-source.cjs");
@@ -129,7 +131,9 @@ const {
   nextWireEstimate,
   REMOTE_BYTE_BUDGET,
 } = require("./frame-rate-policy.cjs");
-const { isOrphaned, watchedPid, abandonedFrameFiles } = require("./orphan-watch.cjs");
+const { watchedPid, abandonedFrameFiles } = require("./orphan-watch.cjs");
+const { startOrphanReaper } = require("./orphan-reaper.cjs");
+const { createLogCollapser } = require("./log-collapse.cjs");
 const {
   surfacePlan, surfaceResizeNeeded, paintingTransition, agentNeedsGeometry, agentSendsInput, INPUT_SETTLE_MS,
   restoredLayoutScript,
@@ -594,12 +598,19 @@ for (const stream of [process.stdout, process.stderr]) {
   stream.on("error", () => {});
 }
 const writeError = console.error.bind(console);
-console.error = (...args) => {
-  const line = args.map((part) => (typeof part === "string" ? part : String(part))).join(" ");
-  engineLog.push({ at: Date.now(), line });
-  if (engineLog.length > 400) engineLog.shift();
-  writeError(...args);
-};
+// Identical lines in a row are written once and then counted (log-collapse.cjs): a loop that logs
+// on every turn filled engine-hosted.log to 12.7GB before anyone saw it. `engineLog` gets the same
+// collapsed stream, so `engine-log` shows the count rather than 400 copies of one line.
+const logCollapser = createLogCollapser({
+  write: (line) => {
+    engineLog.push({ at: Date.now(), line });
+    if (engineLog.length > 400) engineLog.shift();
+    writeError(line);
+  },
+});
+console.error = (...args) => logCollapser.log(formatLogLine(...args));
+// A run still being counted when the process ends is written, so its last count is not lost.
+process.on("exit", () => logCollapser.flush());
 
 // An exception nothing caught in this process is logged, not shown. Electron's default shows a modal
 // "Uncaught Exception" dialog per throw. A hosted engine serves every pane of every tmux window, and
@@ -12835,15 +12846,17 @@ app.whenReady().then(async () => {
   // The owner is resolved once rather than per tick: it cannot change over this process's
   // life, and re-reading it every second only invites the reading to differ from the one the
   // rest of startup used.
-  const ownerPid = watchedPid(process.env);
-  orphanWatchdog = setInterval(() => {
-    if (!isOrphaned(ownerPid, process.ppid)) return;
-    clearInterval(orphanWatchdog);
-    orphanWatchdog = null;
-    console.error("tweb: owner is gone, quitting");
-    app.quit();
-  }, 1000);
-  orphanWatchdog.unref();
+  //
+  // On its own thread (orphan-reaper.cjs), because a main-thread timer was found not to run: a
+  // hosted engine stuck in a microtask loop sat orphaned at ppid 1 for thirteen days. The quit is
+  // still asked for here first; the reaper kills the process only if it is alive after the grace.
+  orphanWatchdog = startOrphanReaper({
+    ownerPid: watchedPid(process.env),
+    onOrphaned: () => {
+      console.error("tweb: owner is gone, quitting");
+      app.quit();
+    },
+  });
   hiddenWindowWatchdog = setInterval(() => {
     enforceHiddenWindows();
     // Its own try: a failure reading metrics must not stop the hidden-window reconciler.
