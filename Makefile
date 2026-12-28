@@ -96,6 +96,8 @@ electron-check: electron-test ## Check the Electron JavaScript syntax
 	node --check electron/audio-owner.cjs
 	node --check electron/audio-focus.cjs
 	node --check electron/orphan-watch.cjs
+	node --check electron/orphan-reaper.cjs
+	node --check electron/log-collapse.cjs
 	node --check electron/surface-policy.cjs
 	node --check electron/agent-key.cjs
 	node --check electron/renderer-recovery.cjs
